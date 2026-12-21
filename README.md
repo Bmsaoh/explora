@@ -105,6 +105,11 @@ explora
   instalados que abrem aquele tipo de arquivo), Outro programa...,
   copiar, recortar, colar, duplicar, renomear, copiar caminho,
   favoritar, terminal aqui
+- **Seleção múltipla**: `Ctrl+clique`, `Shift+clique`, caixa de seleção
+  arrastando no fundo, `Ctrl+A` — copiar, mover, duplicar e lixeira em lote
+- **Arrastar e soltar**: arraste itens para pastas e locais da barra
+  lateral (segure `Ctrl` para copiar); solte arquivos de outros
+  aplicativos na janela para copiar para a pasta atual
 - **Operações em segundo plano** com barra de progresso e cancelamento
 - **Lixeira freedesktop** com desfazer (`Ctrl+Z`)
 - **Painel de detalhes**: tipo, tamanho, data, permissões Unix,
@@ -123,7 +128,9 @@ explora
 | `Ctrl+L` | Digitar caminho |
 | `Ctrl+F` | Buscar na pasta |
 | `Ctrl+H` | Mostrar/ocultar arquivos ocultos |
+| `Ctrl+A` | Selecionar tudo |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copiar / recortar / colar |
+| `Shift+setas` | Estender a seleção |
 | `Ctrl+D` | Duplicar |
 | `Ctrl+Z` | Desfazer (restaurar da lixeira) |
 | `Ctrl+T` | Terminal aqui |

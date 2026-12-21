@@ -2,6 +2,7 @@
 //! painel de detalhes e diálogos.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -80,7 +81,7 @@ enum Dialog {
     NewFolder,
     NewFile,
     Rename(PathBuf),
-    Delete(PathBuf),
+    Delete(Vec<PathBuf>),
     OpenWith(PathBuf),
 }
 
@@ -94,12 +95,12 @@ enum Action {
     NewFolder,
     NewFile,
     Rename(PathBuf),
-    Delete(PathBuf),
-    Copy(PathBuf),
-    Cut(PathBuf),
+    Delete(Vec<PathBuf>),
+    Copy(Vec<PathBuf>),
+    Cut(Vec<PathBuf>),
     Paste,
-    Duplicate(PathBuf),
-    CopyPath(PathBuf),
+    Duplicate(Vec<PathBuf>),
+    CopyPath(Vec<PathBuf>),
     OpenTerminal,
     AddFavorite(PathBuf),
     RemoveFavorite(PathBuf),
@@ -114,7 +115,7 @@ type LoadResult = (u64, PathBuf, Result<Vec<Entry>, String>);
 
 struct JobOutcome {
     result: Result<(), String>,
-    destination: PathBuf,
+    destinations: Vec<PathBuf>,
     verb: &'static str,
 }
 
@@ -130,7 +131,15 @@ struct Job {
 pub struct Explora {
     current: PathBuf,
     entries: Vec<Rc<Entry>>,
-    selected: Option<PathBuf>,
+    selected: HashSet<PathBuf>,
+    anchor: Option<PathBuf>,
+    drag_paths: Vec<PathBuf>,
+    drag_start: Option<Pos2>,
+    dragging: bool,
+    band_start: Option<Pos2>,
+    band_base: HashSet<PathBuf>,
+    drop_targets: Vec<(Rect, PathBuf)>,
+    item_rects: Vec<(Rect, PathBuf)>,
     history: Vec<PathBuf>,
     history_index: usize,
     search: String,
@@ -146,10 +155,10 @@ pub struct Explora {
     dialog: Dialog,
     dialog_input: String,
     dialog_focus_pending: bool,
-    clipboard: Option<(PathBuf, bool)>, // (caminho, é recortar)
+    clipboard: Option<(Vec<PathBuf>, bool)>, // (caminhos, é recortar)
     favorites: Vec<PathBuf>,
     mounts: Vec<PathBuf>,
-    undo_trash: Option<(PathBuf, PathBuf)>, // (original, na lixeira)
+    undo_trash: Vec<(PathBuf, PathBuf)>, // (original, na lixeira)
     preview_cache: Option<(PathBuf, String)>,
     count_cache: Option<(PathBuf, usize)>,
     entries_version: u64,
@@ -194,12 +203,12 @@ impl Explora {
     fn with_config_dir(start: Option<PathBuf>, cfg_dir: PathBuf) -> Self {
         let home = fs_ops::home_dir();
         let (current, selected) = match start {
-            Some(p) if p.is_dir() => (p, None),
+            Some(p) if p.is_dir() => (p, HashSet::new()),
             Some(p) if p.exists() => (
                 p.parent().map(|d| d.to_path_buf()).unwrap_or(home),
-                Some(p),
+                HashSet::from([p]),
             ),
-            _ => (home, None),
+            _ => (home, HashSet::new()),
         };
         let (view, show_hidden, sort_by, ascending) = load_settings(&cfg_dir);
         let watch_target = Arc::new(Mutex::new(current.clone()));
@@ -210,7 +219,15 @@ impl Explora {
         let mut app = Explora {
             current: current.clone(),
             entries: Vec::new(),
+            anchor: selected.iter().next().cloned(),
             selected,
+            drag_paths: Vec::new(),
+            drag_start: None,
+            dragging: false,
+            band_start: None,
+            band_base: HashSet::new(),
+            drop_targets: Vec::new(),
+            item_rects: Vec::new(),
             history: vec![current],
             history_index: 0,
             search: String::new(),
@@ -229,7 +246,7 @@ impl Explora {
             clipboard: None,
             favorites: load_favorites(&cfg_dir),
             mounts: fs_ops::removable_mounts(),
-            undo_trash: None,
+            undo_trash: Vec::new(),
             preview_cache: None,
             count_cache: None,
             entries_version: 0,
@@ -308,11 +325,9 @@ impl Explora {
                 self.entries.shrink_to_fit();
                 // Devolve ao sistema a memoria temporaria da listagem.
                 unsafe { libc::malloc_trim(0) };
-                if let Some(sel) = &self.selected {
-                    if !self.entries.iter().any(|e| &e.path == sel) {
-                        self.selected = None;
-                    }
-                }
+                let present: HashSet<&PathBuf> =
+                    self.entries.iter().map(|e| &e.path).collect();
+                self.selected.retain(|p| present.contains(p));
             }
             Err(e) => {
                 self.entries.clear();
@@ -342,56 +357,74 @@ impl Explora {
         }
     }
 
-    fn start_copy_job(
+    fn start_copy_jobs(
         &mut self,
-        src: PathBuf,
-        destination: PathBuf,
-        remove_src: bool,
+        items: Vec<(PathBuf, PathBuf, bool)>, // (origem, destino, remover origem)
         verb: &'static str,
     ) {
+        if items.is_empty() {
+            return;
+        }
         let total = Arc::new(Mutex::new(0u64));
         let done = Arc::new(Mutex::new(0u64));
         let cancelled = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let label = format!(
-            "{} {}",
-            verb,
-            src.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        );
+        let label = if items.len() == 1 {
+            format!(
+                "{} {}",
+                verb,
+                items[0]
+                    .0
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            )
+        } else {
+            format!("{} {} itens", verb, items.len())
+        };
         let total_thread = Arc::clone(&total);
         let done_thread = Arc::clone(&done);
         let cancelled_thread = Arc::clone(&cancelled);
         let ctx_holder = Arc::clone(&self.egui_ctx);
-        let destination_thread = destination.clone();
         std::thread::spawn(move || {
             if let Ok(mut t) = total_thread.lock() {
-                *t = fs_ops::total_size(&src);
+                *t = items.iter().map(|(src, _, _)| fs_ops::total_size(src)).sum();
             }
             let mut copied: u64 = 0;
-            let mut progress = |bytes: u64| {
-                copied += bytes;
-                if let Ok(mut d) = done_thread.lock() {
-                    *d = copied;
+            let mut destinations = Vec::new();
+            let mut result: Result<(), String> = Ok(());
+            for (src, destination, remove_src) in &items {
+                if cancelled_thread.load(AtomicOrdering::Relaxed) {
+                    result = Err("cancelado".to_owned());
+                    break;
                 }
-            };
-            let result = fs_ops::copy_recursive_progress(
-                &src,
-                &destination_thread,
-                &cancelled_thread,
-                &mut progress,
-            )
-            .and_then(|()| {
-                if remove_src {
-                    fs_ops::remove_recursive(&src)
-                } else {
-                    Ok(())
+                let mut progress = |bytes: u64| {
+                    copied += bytes;
+                    if let Ok(mut d) = done_thread.lock() {
+                        *d = copied;
+                    }
+                };
+                result = fs_ops::copy_recursive_progress(
+                    src,
+                    destination,
+                    &cancelled_thread,
+                    &mut progress,
+                )
+                .and_then(|()| {
+                    if *remove_src {
+                        fs_ops::remove_recursive(src)
+                    } else {
+                        Ok(())
+                    }
+                });
+                if result.is_err() {
+                    break;
                 }
-            });
+                destinations.push(destination.clone());
+            }
             let _ = tx.send(JobOutcome {
                 result,
-                destination: destination_thread,
+                destinations,
                 verb,
             });
             if let Ok(holder) = ctx_holder.lock() {
@@ -415,9 +448,14 @@ impl Explora {
         self.job = None;
         match outcome.result {
             Ok(()) => {
-                self.status = format!("{}: {}", outcome.verb, outcome.destination.display());
+                self.status = if outcome.destinations.len() == 1 {
+                    format!("{}: {}", outcome.verb, outcome.destinations[0].display())
+                } else {
+                    format!("{}: {} itens", outcome.verb, outcome.destinations.len())
+                };
                 self.reload();
-                self.selected = Some(outcome.destination);
+                self.anchor = outcome.destinations.first().cloned();
+                self.selected = outcome.destinations.into_iter().collect();
             }
             Err(e) if e == "cancelado" => {
                 self.status = "Operação cancelada.".to_owned();
@@ -444,7 +482,7 @@ impl Explora {
         self.history.push(path.clone());
         self.history_index = self.history.len() - 1;
         self.current = path;
-        self.selected = None;
+        self.clear_selection();
         self.search.clear();
         self.editing_path = false;
         self.list_offset = 0.0;
@@ -461,7 +499,7 @@ impl Explora {
         }
         self.history_index = next as usize;
         self.current = self.history[self.history_index].clone();
-        self.selected = None;
+        self.clear_selection();
         self.search.clear();
         self.editing_path = false;
         self.list_offset = 0.0;
@@ -525,8 +563,65 @@ impl Explora {
     }
 
     fn selected_entry(&self) -> Option<Rc<Entry>> {
-        let sel = self.selected.as_ref()?;
+        let sel = self.primary_selected()?;
         self.entries.iter().find(|e| &e.path == sel).cloned()
+    }
+
+    fn primary_selected(&self) -> Option<&PathBuf> {
+        match &self.anchor {
+            Some(a) if self.selected.contains(a) => Some(a),
+            _ => self.selected.iter().next(),
+        }
+    }
+
+    fn select_only(&mut self, path: PathBuf) {
+        self.anchor = Some(path.clone());
+        self.selected = HashSet::from([path]);
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+    }
+
+    /// Caminhos sobre os quais uma acao do menu atua: a selecao inteira
+    /// se o item clicado faz parte dela, senao so ele.
+    fn action_paths(&self, entry: &Entry) -> Vec<PathBuf> {
+        if self.selected.contains(&entry.path) && self.selected.len() > 1 {
+            let mut paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
+            paths.sort();
+            paths
+        } else {
+            vec![entry.path.clone()]
+        }
+    }
+
+    /// Clique numa linha/cartao com modificadores (Ctrl alterna,
+    /// Shift seleciona o intervalo a partir da ancora).
+    fn click_select(&mut self, visible: &[Rc<Entry>], index: usize, modifiers: egui::Modifiers) {
+        let path = visible[index].path.clone();
+        if modifiers.shift {
+            if let Some(anchor) = self.anchor.clone() {
+                if let Some(start) = visible.iter().position(|e| e.path == anchor) {
+                    let (lo, hi) = (start.min(index), start.max(index));
+                    if !modifiers.ctrl {
+                        self.selected.clear();
+                    }
+                    for e in &visible[lo..=hi] {
+                        self.selected.insert(e.path.clone());
+                    }
+                    return;
+                }
+            }
+            self.select_only(path);
+        } else if modifiers.ctrl {
+            if !self.selected.remove(&path) {
+                self.selected.insert(path.clone());
+            }
+            self.anchor = Some(path);
+        } else {
+            self.select_only(path);
+        }
     }
 
     /// Clique duplo próprio (mesmo item em até 450 ms). O double_clicked
@@ -688,41 +783,60 @@ impl Explora {
     }
 
     fn paste(&mut self) {
-        let Some((src, cut)) = self.clipboard.clone() else {
+        let Some((sources, cut)) = self.clipboard.clone() else {
             return;
         };
-        if !src.exists() {
-            self.error = Some(format!("{} não existe mais.", src.display()));
+        let dest_dir = self.current.clone();
+        if self.transfer(&sources, &dest_dir, cut) && cut {
             self.clipboard = None;
-            return;
         }
-        if cut && src.parent() == Some(self.current.as_path()) {
-            self.status = "O item já está nesta pasta.".to_owned();
-            return;
+    }
+
+    /// Copia/move varios itens para uma pasta. Mover no mesmo disco e
+    /// instantaneo (rename); o resto vai para o trabalho em segundo plano.
+    /// Devolve true se algo foi transferido ou enfileirado.
+    fn transfer(&mut self, sources: &[PathBuf], dest_dir: &Path, cut: bool) -> bool {
+        let mut job_items: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+        let mut moved: Vec<PathBuf> = Vec::new();
+        for src in sources {
+            if !src.exists() {
+                self.error = Some(format!("{} não existe mais.", src.display()));
+                continue;
+            }
+            if cut && src.parent() == Some(dest_dir) {
+                continue; // ja esta nesta pasta
+            }
+            if src.is_dir() && dest_dir.starts_with(src) {
+                self.error = Some("Não dá para colar uma pasta dentro dela mesma.".to_owned());
+                continue;
+            }
+            let name = src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "item".to_owned());
+            let destination = fs_ops::unique_destination(dest_dir, &name);
+            if cut && fs::rename(src, &destination).is_ok() {
+                moved.push(destination);
+            } else {
+                job_items.push((src.clone(), destination, cut));
+            }
         }
-        if src.is_dir() && self.current.starts_with(&src) {
-            self.error = Some("Não dá para colar uma pasta dentro dela mesma.".to_owned());
-            return;
-        }
-        let name = src
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "item".to_owned());
-        let destination = fs_ops::unique_destination(&self.current, &name);
-        if cut && fs::rename(&src, &destination).is_ok() {
-            // Mesmo sistema de arquivos: mover é instantâneo.
-            self.clipboard = None;
-            self.status = format!("Movido para {}", destination.display());
+        if !moved.is_empty() {
+            self.status = if moved.len() == 1 {
+                format!("Movido para {}", moved[0].display())
+            } else {
+                format!("Movidos {} itens", moved.len())
+            };
             self.reload();
-            self.selected = Some(destination);
-            return;
+            self.anchor = moved.first().cloned();
+            self.selected = moved.into_iter().collect();
         }
-        // Copiar (ou mover entre discos) roda em segundo plano com progresso.
-        let verb = if cut { "Movendo" } else { "Copiando" };
-        if cut {
-            self.clipboard = None;
+        if !job_items.is_empty() {
+            let verb = if cut { "Movendo" } else { "Copiando" };
+            self.start_copy_jobs(job_items, verb);
+            return true;
         }
-        self.start_copy_job(src, destination, cut, verb);
+        !self.selected.is_empty() || cut
     }
 
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
@@ -749,31 +863,50 @@ impl Explora {
                     .unwrap_or_default();
                 self.open_dialog(Dialog::Rename(path), &name);
             }
-            Action::Delete(path) => {
-                self.dialog = Dialog::Delete(path);
+            Action::Delete(paths) => {
+                self.dialog = Dialog::Delete(paths);
             }
-            Action::Copy(path) => {
-                self.status = format!("Copiado: {}", path.display());
-                self.clipboard = Some((path, false));
+            Action::Copy(paths) => {
+                self.status = if paths.len() == 1 {
+                    format!("Copiado: {}", paths[0].display())
+                } else {
+                    format!("Copiados {} itens", paths.len())
+                };
+                self.clipboard = Some((paths, false));
             }
-            Action::Cut(path) => {
-                self.status = format!("Recortado: {}", path.display());
-                self.clipboard = Some((path, true));
+            Action::Cut(paths) => {
+                self.status = if paths.len() == 1 {
+                    format!("Recortado: {}", paths[0].display())
+                } else {
+                    format!("Recortados {} itens", paths.len())
+                };
+                self.clipboard = Some((paths, true));
             }
             Action::Paste => self.paste(),
-            Action::Duplicate(path) => {
-                if let Some(parent) = path.parent().map(|p| p.to_path_buf()) {
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let destination = fs_ops::unique_destination(&parent, &name);
-                    self.start_copy_job(path, destination, false, "Duplicando");
-                }
+            Action::Duplicate(paths) => {
+                let items: Vec<(PathBuf, PathBuf, bool)> = paths
+                    .into_iter()
+                    .filter_map(|path| {
+                        let parent = path.parent()?.to_path_buf();
+                        let name = path.file_name()?.to_string_lossy().into_owned();
+                        let destination = fs_ops::unique_destination(&parent, &name);
+                        Some((path, destination, false))
+                    })
+                    .collect();
+                self.start_copy_jobs(items, "Duplicando");
             }
-            Action::CopyPath(path) => {
-                ctx.copy_text(path.display().to_string());
-                self.status = "Caminho copiado.".to_owned();
+            Action::CopyPath(paths) => {
+                let text = paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ctx.copy_text(text);
+                self.status = if paths.len() == 1 {
+                    "Caminho copiado.".to_owned()
+                } else {
+                    format!("{} caminhos copiados.", paths.len())
+                };
             }
             Action::OpenTerminal => self.open_terminal(),
             Action::OpenWith(path, exec) => {
@@ -809,7 +942,10 @@ impl Explora {
                 save_favorites(&self.config_dir, &self.favorites);
             }
             Action::UndoTrash => {
-                if let Some((original, trashed)) = self.undo_trash.take() {
+                let items = std::mem::take(&mut self.undo_trash);
+                let mut restored = 0usize;
+                let mut failed: Vec<(PathBuf, PathBuf)> = Vec::new();
+                for (original, trashed) in items {
                     let parent = original.parent().map(|p| p.to_path_buf());
                     match parent {
                         Some(parent) if parent.is_dir() => {
@@ -825,19 +961,27 @@ impl Explora {
                                         .and_then(|_| fs_ops::remove_recursive(&trashed))
                                 });
                             match result {
-                                Ok(()) => {
-                                    self.status =
-                                        format!("Restaurado para {}", destination.display());
-                                    self.reload();
-                                }
+                                Ok(()) => restored += 1,
                                 Err(e) => {
                                     self.error = Some(format!("Falha ao restaurar: {e}"));
-                                    self.undo_trash = Some((original, trashed));
+                                    failed.push((original, trashed));
                                 }
                             }
                         }
-                        _ => self.error = Some("A pasta original não existe mais.".to_owned()),
+                        _ => {
+                            self.error = Some("A pasta original não existe mais.".to_owned());
+                            failed.push((original, trashed));
+                        }
                     }
+                }
+                self.undo_trash = failed;
+                if restored > 0 {
+                    self.status = if restored == 1 {
+                        "Restaurado da lixeira.".to_owned()
+                    } else {
+                        format!("Restaurados {restored} itens da lixeira.")
+                    };
+                    self.reload();
                 }
             }
         }
@@ -872,7 +1016,7 @@ impl Explora {
                     Ok(()) => {
                         self.dialog = Dialog::None;
                         self.reload();
-                        self.selected = Some(destination);
+                        self.select_only(destination);
                         self.status = format!("Criado: {name}");
                     }
                     Err(e) => self.error = Some(format!("Não foi possível criar: {e}")),
@@ -895,24 +1039,41 @@ impl Explora {
                     Ok(()) => {
                         self.dialog = Dialog::None;
                         self.reload();
-                        self.selected = Some(destination);
+                        self.select_only(destination);
                         self.status = format!("Renomeado para {name}");
                     }
                     Err(e) => self.error = Some(format!("Não foi possível renomear: {e}")),
                 }
             }
-            Dialog::Delete(path) => match fs_ops::move_to_trash_in(&path, self.trash_root.as_deref()) {
-                Ok(trashed) => {
-                    self.dialog = Dialog::None;
-                    self.undo_trash = Some((path.clone(), trashed));
-                    if self.selected.as_ref() == Some(&path) {
-                        self.selected = None;
+            Dialog::Delete(paths) => {
+                let mut trashed_items: Vec<(PathBuf, PathBuf)> = Vec::new();
+                let mut first_error: Option<String> = None;
+                for path in &paths {
+                    match fs_ops::move_to_trash_in(path, self.trash_root.as_deref()) {
+                        Ok(trashed) => trashed_items.push((path.clone(), trashed)),
+                        Err(e) => {
+                            if first_error.is_none() {
+                                first_error = Some(e);
+                            }
+                        }
                     }
-                    self.reload();
-                    self.status = "Movido para a lixeira.".to_owned();
                 }
-                Err(e) => self.error = Some(format!("Não foi possível mover para a lixeira: {e}")),
-            },
+                self.dialog = Dialog::None;
+                if !trashed_items.is_empty() {
+                    let count = trashed_items.len();
+                    self.undo_trash = trashed_items;
+                    self.clear_selection();
+                    self.reload();
+                    self.status = if count == 1 {
+                        "Movido para a lixeira.".to_owned()
+                    } else {
+                        format!("{count} itens movidos para a lixeira.")
+                    };
+                }
+                if let Some(e) = first_error {
+                    self.error = Some(format!("Não foi possível mover para a lixeira: {e}"));
+                }
+            }
             Dialog::OpenWith(path) => {
                 if name.is_empty() {
                     self.error = Some("Digite o nome do programa.".to_owned());
@@ -947,7 +1108,7 @@ impl Explora {
         } else if expanded.exists() {
             if let Some(parent) = expanded.parent().map(|p| p.to_path_buf()) {
                 self.navigate(parent);
-                self.selected = Some(expanded);
+                self.select_only(expanded);
             }
         } else {
             self.error = Some(format!("Caminho não encontrado: {}", expanded.display()));
@@ -965,7 +1126,7 @@ impl Explora {
             focused,
             Some(id) if id == Id::new("search") || id == Id::new("path_input") || id == Id::new("dialog_input")
         );
-        let (ctrl_l, ctrl_f, ctrl_h, f5, alt_left, alt_right, alt_up, backspace, delete, f2, enter, escape, ctrl_c, ctrl_x, ctrl_v, ctrl_t, ctrl_d, ctrl_z, down, up, right, left, page_down, page_up, home_key, end_key) =
+        let (ctrl_l, ctrl_f, ctrl_h, f5, alt_left, alt_right, alt_up, backspace, delete, f2, enter, escape, ctrl_c, ctrl_x, ctrl_v, ctrl_t, ctrl_d, ctrl_z, ctrl_a, shift_held, down, up, right, left, page_down, page_up, home_key, end_key) =
             ctx.input(|i| {
                 let ctrl = i.modifiers.ctrl;
                 (
@@ -987,6 +1148,8 @@ impl Explora {
                     ctrl && i.key_pressed(Key::T),
                     ctrl && i.key_pressed(Key::D),
                     ctrl && i.key_pressed(Key::Z),
+                    ctrl && i.key_pressed(Key::A),
+                    i.modifiers.shift,
                     i.key_pressed(Key::ArrowDown),
                     i.key_pressed(Key::ArrowUp),
                     i.key_pressed(Key::ArrowRight),
@@ -1006,7 +1169,7 @@ impl Explora {
             } else if !self.search.is_empty() {
                 self.search.clear();
             } else {
-                self.selected = None;
+                self.clear_selection();
             }
             return;
         }
@@ -1037,11 +1200,18 @@ impl Explora {
             *action = Some(Action::OpenTerminal);
         } else if ctrl_v {
             *action = Some(Action::Paste);
-        } else if ctrl_z && self.undo_trash.is_some() {
+        } else if ctrl_z && !self.undo_trash.is_empty() {
             *action = Some(Action::UndoTrash);
+        } else if ctrl_a {
+            self.selected = visible.iter().map(|e| e.path.clone()).collect();
+            if self.anchor.is_none() {
+                self.anchor = visible.first().map(|e| e.path.clone());
+            }
         } else if ctrl_d {
-            if let Some(sel) = &self.selected {
-                *action = Some(Action::Duplicate(sel.clone()));
+            if !self.selected.is_empty() {
+                let mut paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
+                paths.sort();
+                *action = Some(Action::Duplicate(paths));
             }
         } else if down || up || right || left || page_down || page_up || home_key || end_key {
             let columns = if self.view == ViewMode::Grid {
@@ -1067,16 +1237,20 @@ impl Explora {
             } else {
                 -1
             };
-            self.move_selection(visible, delta);
-        } else if let Some(sel) = self.selected.clone() {
+            self.move_selection(visible, delta, shift_held);
+        } else if !self.selected.is_empty() {
+            let mut paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
+            paths.sort();
             if delete {
-                *action = Some(Action::Delete(sel));
+                *action = Some(Action::Delete(paths));
             } else if f2 {
-                *action = Some(Action::Rename(sel));
+                if let Some(sel) = self.primary_selected().cloned() {
+                    *action = Some(Action::Rename(sel));
+                }
             } else if ctrl_c {
-                *action = Some(Action::Copy(sel));
+                *action = Some(Action::Copy(paths));
             } else if ctrl_x {
-                *action = Some(Action::Cut(sel));
+                *action = Some(Action::Cut(paths));
             } else if enter {
                 if let Some(entry) = self.selected_entry() {
                     *action = Some(Action::Open(entry));
@@ -1085,13 +1259,12 @@ impl Explora {
         }
     }
 
-    fn move_selection(&mut self, visible: &[Rc<Entry>], delta: isize) {
+    fn move_selection(&mut self, visible: &[Rc<Entry>], delta: isize, extend: bool) {
         if visible.is_empty() {
             return;
         }
         let current_index = self
-            .selected
-            .as_ref()
+            .primary_selected()
             .and_then(|sel| visible.iter().position(|e| &e.path == sel));
         let next = match current_index {
             Some(index) => (index as isize)
@@ -1105,7 +1278,21 @@ impl Explora {
                 }
             }
         };
-        self.selected = Some(visible[next].path.clone());
+        if extend {
+            // Shift+setas: estende a selecao a partir da ancora.
+            let anchor_index = self
+                .anchor
+                .as_ref()
+                .and_then(|a| visible.iter().position(|e| &e.path == a))
+                .unwrap_or(next);
+            if self.anchor.is_none() {
+                self.anchor = Some(visible[anchor_index].path.clone());
+            }
+            let (lo, hi) = (anchor_index.min(next), anchor_index.max(next));
+            self.selected = visible[lo..=hi].iter().map(|e| e.path.clone()).collect();
+        } else {
+            self.select_only(visible[next].path.clone());
+        }
         // Rola só o necessário para a seleção ficar visível.
         match self.view {
             ViewMode::List => {
@@ -1145,7 +1332,9 @@ impl Explora {
         ui.add_space(4.0);
         for (label, path) in self.places_cache.clone() {
             let is_current = path == self.current;
-            if place_row(ui, &label, &path, is_current).clicked() {
+            let response = place_row(ui, &label, &path, is_current);
+            self.drop_targets.push((response.rect, path.clone()));
+            if response.clicked() {
                 *action = Some(Action::Navigate(path.clone()));
             }
         }
@@ -1160,6 +1349,7 @@ impl Explora {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| mount.display().to_string());
                 let response = place_row(ui, &label, &mount, mount == self.current);
+                self.drop_targets.push((response.rect, mount.clone()));
                 if response.clicked() {
                     *action = Some(Action::Navigate(mount.clone()));
                 }
@@ -1180,6 +1370,7 @@ impl Explora {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| favorite.display().to_string());
             let response = place_row(ui, &label, &favorite, favorite == self.current);
+            self.drop_targets.push((response.rect, favorite.clone()));
             if response.clicked() {
                 *action = Some(Action::Navigate(favorite.clone()));
             }
@@ -1400,10 +1591,17 @@ impl Explora {
     fn entry_context_menu(
         ui: &mut egui::Ui,
         entry: &Rc<Entry>,
+        paths: &[PathBuf],
         apps: &[fs_ops::DesktopApp],
         can_paste: bool,
         action: &mut Option<Action>,
     ) {
+        let many = paths.len() > 1;
+        let suffix = if many {
+            format!(" ({} itens)", paths.len())
+        } else {
+            String::new()
+        };
         ui.set_min_width(230.0);
         if ui.button(if entry.is_dir { "Abrir pasta" } else { "Abrir" }).clicked() {
             *action = Some(Action::Open(entry.clone()));
@@ -1429,12 +1627,12 @@ impl Explora {
             });
         }
         ui.separator();
-        if ui.button("Copiar").clicked() {
-            *action = Some(Action::Copy(entry.path.clone()));
+        if ui.button(format!("Copiar{suffix}")).clicked() {
+            *action = Some(Action::Copy(paths.to_vec()));
             ui.close_menu();
         }
-        if ui.button("Recortar").clicked() {
-            *action = Some(Action::Cut(entry.path.clone()));
+        if ui.button(format!("Recortar{suffix}")).clicked() {
+            *action = Some(Action::Cut(paths.to_vec()));
             ui.close_menu();
         }
         if entry.is_dir
@@ -1445,8 +1643,8 @@ impl Explora {
             *action = Some(Action::PasteInto(entry.path.clone()));
             ui.close_menu();
         }
-        if ui.button("Duplicar").clicked() {
-            *action = Some(Action::Duplicate(entry.path.clone()));
+        if ui.button(format!("Duplicar{suffix}")).clicked() {
+            *action = Some(Action::Duplicate(paths.to_vec()));
             ui.close_menu();
         }
         ui.separator();
@@ -1462,13 +1660,13 @@ impl Explora {
             *action = Some(Action::OpenTerminalIn(entry.path.clone()));
             ui.close_menu();
         }
-        if ui.button("Copiar caminho").clicked() {
-            *action = Some(Action::CopyPath(entry.path.clone()));
+        if ui.button(if many { "Copiar caminhos" } else { "Copiar caminho" }).clicked() {
+            *action = Some(Action::CopyPath(paths.to_vec()));
             ui.close_menu();
         }
         ui.separator();
-        if ui.button("Mover para a lixeira").clicked() {
-            *action = Some(Action::Delete(entry.path.clone()));
+        if ui.button(format!("Mover para a lixeira{suffix}")).clicked() {
+            *action = Some(Action::Delete(paths.to_vec()));
             ui.close_menu();
         }
     }
@@ -1500,12 +1698,82 @@ impl Explora {
             ui.close_menu();
         }
         if ui.button("Copiar caminho da pasta").clicked() {
-            *action = Some(Action::CopyPath(self.current.clone()));
+            *action = Some(Action::CopyPath(vec![self.current.clone()]));
             ui.close_menu();
         }
         if ui.button("Atualizar").clicked() {
             *action = Some(Action::Refresh);
             ui.close_menu();
+        }
+    }
+
+    /// Clique/arrastar numa linha ou cartao (lista e grade).
+    fn item_interaction(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        entry: &Rc<Entry>,
+        index: usize,
+        visible: &[Rc<Entry>],
+        action: &mut Option<Action>,
+    ) {
+        self.item_rects.push((response.rect, entry.path.clone()));
+        if entry.is_dir {
+            self.drop_targets.push((response.rect, entry.path.clone()));
+        }
+        let modifiers = ui.input(|i| i.modifiers);
+        if response.secondary_clicked() && !self.selected.contains(&entry.path) {
+            self.select_only(entry.path.clone());
+        }
+        if response.drag_started() {
+            if !self.selected.contains(&entry.path) {
+                self.select_only(entry.path.clone());
+            }
+            let mut paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
+            paths.sort();
+            self.drag_paths = paths;
+            self.drag_start = ui.input(|i| i.pointer.interact_pos());
+            self.dragging = false;
+        }
+        if response.dragged() {
+            if let (Some(start), Some(pos)) =
+                (self.drag_start, ui.input(|i| i.pointer.interact_pos()))
+            {
+                if start.distance(pos) > 6.0 {
+                    self.dragging = true;
+                }
+            }
+        }
+        if response.drag_stopped() {
+            if self.dragging {
+                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                    let target = self
+                        .drop_targets
+                        .iter()
+                        .rev()
+                        .find(|(rect, path)| {
+                            rect.contains(pos)
+                                && *path != self.current
+                                && !self.drag_paths.contains(path)
+                        })
+                        .map(|(_, path)| path.clone());
+                    if let Some(dest) = target {
+                        let sources = std::mem::take(&mut self.drag_paths);
+                        let copy = ui.input(|i| i.modifiers.ctrl);
+                        self.transfer(&sources, &dest, !copy);
+                    }
+                }
+            }
+            self.dragging = false;
+            self.drag_start = None;
+            self.drag_paths.clear();
+        }
+        if response.clicked() {
+            let plain = !modifiers.ctrl && !modifiers.shift;
+            self.click_select(visible, index, modifiers);
+            if plain && self.register_click(&entry.path, ui.input(|i| i.time)) {
+                *action = Some(Action::Open(entry.clone()));
+            }
         }
     }
 
@@ -1566,9 +1834,9 @@ impl Explora {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for index in range {
                     let entry = &visible[index];
-            let is_selected = self.selected.as_ref() == Some(&entry.path);
+            let is_selected = self.selected.contains(&entry.path);
             let (rect, response) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click_and_drag());
             let painter = ui.painter().clone();
             if is_selected {
                 painter.rect_filled(rect, 9.0, SELECTED_BG);
@@ -1618,17 +1886,13 @@ impl Explora {
                 MUTED,
             );
 
-            if response.clicked() {
-                self.selected = Some(entry.path.clone());
-                if self.register_click(&entry.path, ui.input(|i| i.time)) {
-                    *action = Some(Action::Open(entry.clone()));
-                }
-            }
+            self.item_interaction(ui, &response, entry, index, visible, action);
                     let entry_clone = entry.clone();
+                    let paths = self.action_paths(entry);
                     let apps = self.apps_for(entry);
                     let can_paste = self.clipboard.is_some();
                     response.context_menu(|ui| {
-                        Self::entry_context_menu(ui, &entry_clone, &apps, can_paste, action);
+                        Self::entry_context_menu(ui, &entry_clone, &paths, &apps, can_paste, action);
                     });
                 }
             });
@@ -1649,14 +1913,16 @@ impl Explora {
                 for row in range {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        for entry in visible
+                        for (offset, entry) in visible
                             .iter()
                             .skip(row * columns)
                             .take(columns)
+                            .enumerate()
                         {
-                let is_selected = self.selected.as_ref() == Some(&entry.path);
+                            let index = row * columns + offset;
+                let is_selected = self.selected.contains(&entry.path);
                 let (rect, response) =
-                    ui.allocate_exact_size(Vec2::new(118.0, 132.0), Sense::click());
+                    ui.allocate_exact_size(Vec2::new(118.0, 132.0), Sense::click_and_drag());
                 let painter = ui.painter().clone();
                 if is_selected {
                     painter.rect_filled(rect, 12.0, SELECTED_BG);
@@ -1719,17 +1985,13 @@ impl Explora {
                     MUTED,
                 );
 
-                if response.clicked() {
-                    self.selected = Some(entry.path.clone());
-                    if self.register_click(&entry.path, ui.input(|i| i.time)) {
-                        *action = Some(Action::Open(entry.clone()));
-                    }
-                }
+                self.item_interaction(ui, &response, entry, index, visible, action);
                             let entry_clone = entry.clone();
+                            let paths = self.action_paths(entry);
                             let apps = self.apps_for(entry);
                             let can_paste = self.clipboard.is_some();
                             response.context_menu(|ui| {
-                                Self::entry_context_menu(ui, &entry_clone, &apps, can_paste, action);
+                                Self::entry_context_menu(ui, &entry_clone, &paths, &apps, can_paste, action);
                             });
                         }
                     });
@@ -1872,12 +2134,13 @@ impl Explora {
             {
                 *action = Some(Action::Open(entry.clone()));
             }
+            let paths = self.action_paths(entry);
             ui.horizontal(|ui| {
                 if ui.button("Copiar").clicked() {
-                    *action = Some(Action::Copy(entry.path.clone()));
+                    *action = Some(Action::Copy(paths.clone()));
                 }
                 if ui.button("Recortar").clicked() {
-                    *action = Some(Action::Cut(entry.path.clone()));
+                    *action = Some(Action::Cut(paths.clone()));
                 }
                 if ui.button("Renomear").clicked() {
                     *action = Some(Action::Rename(entry.path.clone()));
@@ -1885,10 +2148,10 @@ impl Explora {
             });
             ui.horizontal(|ui| {
                 if ui.button("Copiar caminho").clicked() {
-                    *action = Some(Action::CopyPath(entry.path.clone()));
+                    *action = Some(Action::CopyPath(paths.clone()));
                 }
                 if ui.button("Lixeira").clicked() {
-                    *action = Some(Action::Delete(entry.path.clone()));
+                    *action = Some(Action::Delete(paths.clone()));
                 }
             });
         });
@@ -1929,10 +2192,11 @@ impl Explora {
         let mut input = self.dialog_input.clone();
         let focus_pending = self.dialog_focus_pending;
         let delete_name = match &self.dialog {
-            Dialog::Delete(path) => path
+            Dialog::Delete(paths) if paths.len() == 1 => paths[0]
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            Dialog::Delete(paths) => format!("{} itens", paths.len()),
             _ => String::new(),
         };
         let is_delete = matches!(self.dialog, Dialog::Delete(_));
@@ -2009,6 +2273,20 @@ impl Explora {
         if self.loading || self.job.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
+        // Arquivos soltos de outros aplicativos: copia para a pasta atual.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            let dest = self.current.clone();
+            self.transfer(&dropped, &dest, false);
+        }
+        self.drop_targets.clear();
+        self.item_rects.clear();
         let mut action: Option<Action> = None;
         let visible = self.visible_entries();
         self.keyboard(ctx, &mut action, &visible);
@@ -2036,21 +2314,41 @@ impl Explora {
                         "{visible_count} de {} itens",
                         self.entries.len()
                     ));
-                    if let Some(sel) = &self.selected {
+                    if self.selected.len() == 1 {
+                        if let Some(sel) = self.primary_selected() {
+                            ui.weak(format!(
+                                "· selecionado: {}",
+                                sel.file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default()
+                            ));
+                        }
+                    } else if self.selected.len() > 1 {
+                        let total: u64 = self
+                            .entries
+                            .iter()
+                            .filter(|e| self.selected.contains(&e.path))
+                            .map(|e| e.size)
+                            .sum();
                         ui.weak(format!(
-                            "· selecionado: {}",
-                            sel.file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default()
+                            "· {} selecionados ({})",
+                            self.selected.len(),
+                            fs_ops::human_size(total)
                         ));
                     }
-                    if let Some((path, cut)) = &self.clipboard {
+                    if let Some((paths, cut)) = &self.clipboard {
+                        let what = if paths.len() == 1 {
+                            paths[0]
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        } else {
+                            format!("{} itens", paths.len())
+                        };
                         ui.weak(format!(
                             "· {}: {}",
                             if *cut { "recortado" } else { "copiado" },
-                            path.file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default()
+                            what
                         ));
                     }
                     if !self.status.is_empty() {
@@ -2060,7 +2358,7 @@ impl Explora {
                         ui.spinner();
                         ui.weak("carregando...");
                     }
-                    if self.undo_trash.is_some() && ui.button("Desfazer").clicked() {
+                    if !self.undo_trash.is_empty() && ui.button("Desfazer").clicked() {
                         action = Some(Action::UndoTrash);
                     }
                     if let Some(job) = &self.job {
@@ -2167,19 +2465,131 @@ impl Explora {
                     // no egui é quem foi registrado por último, então os
                     // itens recebem o clique e o fundo só pega o vazio.
                     let area = ui.max_rect();
-                    let background = ui.interact(area, Id::new("fundo"), Sense::click());
+                    let background =
+                        ui.interact(area, Id::new("fundo"), Sense::click_and_drag());
                     match self.view {
                         ViewMode::List => self.list_view(ui, &visible, &mut action),
                         ViewMode::Grid => self.grid_view(ui, &visible, &mut action),
                     }
                     if background.clicked() {
-                        self.selected = None;
+                        self.clear_selection();
                     }
                     background.context_menu(|ui| {
                         self.background_context_menu(ui, &mut action);
                     });
                 }
             });
+
+        // Caixa de selecao: arrastar comecando no vazio da area central.
+        // (O fundo nao recebe o arrastar porque a area de rolagem captura.)
+        {
+            let (pressed, down, released, pos, ctrl) = ctx.input(|i| {
+                (
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_down(),
+                    i.pointer.primary_released(),
+                    i.pointer.interact_pos(),
+                    i.modifiers.ctrl,
+                )
+            });
+            if pressed && self.dialog == Dialog::None && !self.dragging {
+                if let Some(pos) = pos {
+                    let over_item = self.item_rects.iter().any(|(r, _)| r.contains(pos));
+                    let in_central = pos.x > 240.0 && pos.y > 70.0 && pos.y < 720.0;
+                    if in_central && !over_item {
+                        self.band_start = Some(pos);
+                        self.band_base = if ctrl {
+                            self.selected.clone()
+                        } else {
+                            HashSet::new()
+                        };
+                    }
+                }
+            }
+            if down {
+                if let (Some(start), Some(pos)) = (self.band_start, pos) {
+                    if start.distance(pos) > 4.0 {
+                        let band = Rect::from_two_pos(start, pos);
+                        let mut selected = self.band_base.clone();
+                        for (rect, path) in &self.item_rects {
+                            if band.intersects(*rect) {
+                                selected.insert(path.clone());
+                            }
+                        }
+                        self.selected = selected;
+                        let painter = ctx.layer_painter(egui::LayerId::new(
+                            egui::Order::Foreground,
+                            Id::new("caixa-selecao"),
+                        ));
+                        painter.rect_filled(
+                            band,
+                            4.0,
+                            Color32::from_rgba_unmultiplied(77, 163, 255, 40),
+                        );
+                        painter.rect_stroke(
+                            band,
+                            4.0,
+                            egui::Stroke::new(1.0_f32, ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            if released {
+                self.band_start = None;
+                self.band_base.clear();
+            }
+        }
+
+        // Fantasma do arrastar + destaque da pasta alvo.
+        if self.dragging && !self.drag_paths.is_empty() {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    Id::new("arrastar"),
+                ));
+                if let Some((rect, _)) = self.drop_targets.iter().rev().find(|(rect, path)| {
+                    rect.contains(pos)
+                        && *path != self.current
+                        && !self.drag_paths.contains(path)
+                }) {
+                    painter.rect_stroke(
+                        *rect,
+                        9.0,
+                        egui::Stroke::new(2.0_f32, ACCENT),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let label = if self.drag_paths.len() == 1 {
+                    self.drag_paths[0]
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                } else {
+                    format!("{} itens", self.drag_paths.len())
+                };
+                let ghost = Rect::from_min_size(
+                    pos + Vec2::new(14.0, 14.0),
+                    Vec2::new(170.0, 30.0),
+                );
+                painter.rect_filled(ghost, 8.0, SELECTED_BG);
+                painter.rect_stroke(
+                    ghost,
+                    8.0,
+                    egui::Stroke::new(1.0_f32, ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+                painter.with_clip_rect(ghost).text(
+                    ghost.left_center() + Vec2::new(10.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    label,
+                    FontId::proportional(13.0),
+                    Color32::WHITE,
+                );
+                ctx.request_repaint();
+            }
+        }
 
         self.dialogs(ctx);
 
@@ -2588,7 +2998,7 @@ mod interaction_tests {
         // Clique simples na primeira linha (pasta-a) seleciona
         click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
         assert_eq!(
-            app.selected.as_deref(),
+            app.primary_selected().map(|p| p.as_path()),
             Some(pasta.as_path()),
             "clique na pasta deveria selecionar"
         );
@@ -2608,7 +3018,7 @@ mod interaction_tests {
         // Clique no arquivo (segunda linha) seleciona
         click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
         assert_eq!(
-            app.selected.as_deref(),
+            app.primary_selected().map(|p| p.as_path()),
             Some(base.join("arquivo.txt").as_path()),
             "clique no arquivo deveria selecionar"
         );
@@ -2622,7 +3032,7 @@ mod interaction_tests {
 
         // Clique no vazio desseleciona
         click(&mut app, &ctx, &mut time, Pos2::new(500.0, 620.0), egui::PointerButton::Primary);
-        assert_eq!(app.selected, None, "clique no vazio deveria desselecionar");
+        assert!(app.selected.is_empty(), "clique no vazio deveria desselecionar");
 
         // Grade: clique no primeiro cartão seleciona a pasta
         app.view = ViewMode::Grid;
@@ -2630,7 +3040,7 @@ mod interaction_tests {
         frame(&mut app, &ctx, time, vec![]);
         click(&mut app, &ctx, &mut time, Pos2::new(315.0, 190.0), egui::PointerButton::Primary);
         assert_eq!(
-            app.selected.as_deref(),
+            app.primary_selected().map(|p| p.as_path()),
             Some(pasta.as_path()),
             "clique no cartão da grade deveria selecionar"
         );
@@ -3012,7 +3422,7 @@ mod interaction_tests {
             "lista recarregou com o arquivo criado",
         );
         click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
-        assert_eq!(app.selected.as_deref(), Some(base.join("original.txt").as_path()));
+        assert_eq!(app.primary_selected().map(|p| p.as_path()), Some(base.join("original.txt").as_path()));
         key(&mut app, &ctx, &mut time, egui::Key::F2, false);
         assert!(matches!(app.dialog, Dialog::Rename(_)), "diálogo renomear");
         time += 0.05;
@@ -3030,7 +3440,7 @@ mod interaction_tests {
         );
 
         // Duplicar com Ctrl+D
-        app.selected = Some(base.join("renomeado.txt"));
+        app.select_only(base.join("renomeado.txt"));
         key(&mut app, &ctx, &mut time, egui::Key::D, true);
         wait_until(
             &mut app,
@@ -3066,7 +3476,7 @@ mod interaction_tests {
 
         // Ctrl+C em copiar.txt (linhas: destino, copiar, mover)
         click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
-        assert_eq!(app.selected.as_deref(), Some(base.join("copiar.txt").as_path()));
+        assert_eq!(app.primary_selected().map(|p| p.as_path()), Some(base.join("copiar.txt").as_path()));
         key(&mut app, &ctx, &mut time, egui::Key::C, true);
         assert!(app.clipboard.is_some(), "Ctrl+C");
         // entra em destino e cola com Ctrl+V
@@ -3081,7 +3491,7 @@ mod interaction_tests {
         click(&mut app, &ctx, &mut time, Pos2::new(28.0, 30.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
         click(&mut app, &ctx, &mut time, Pos2::new(420.0, 240.0), egui::PointerButton::Primary);
-        assert_eq!(app.selected.as_deref(), Some(base.join("mover.txt").as_path()));
+        assert_eq!(app.primary_selected().map(|p| p.as_path()), Some(base.join("mover.txt").as_path()));
         key(&mut app, &ctx, &mut time, egui::Key::X, true);
         click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
         click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
@@ -3158,15 +3568,15 @@ mod interaction_tests {
         fs::write(base.join(".oculto"), "x").unwrap();
         let (mut app, ctx, mut time) = make_app(&base);
         key(&mut app, &ctx, &mut time, egui::Key::ArrowDown, false);
-        assert_eq!(app.selected.as_deref(), Some(base.join("a.txt").as_path()), "seta baixo 1");
+        assert_eq!(app.primary_selected().map(|p| p.as_path()), Some(base.join("a.txt").as_path()), "seta baixo 1");
         key(&mut app, &ctx, &mut time, egui::Key::ArrowDown, false);
-        assert_eq!(app.selected.as_deref(), Some(base.join("b.txt").as_path()), "seta baixo 2");
+        assert_eq!(app.primary_selected().map(|p| p.as_path()), Some(base.join("b.txt").as_path()), "seta baixo 2");
         key(&mut app, &ctx, &mut time, egui::Key::ArrowUp, false);
-        assert_eq!(app.selected.as_deref(), Some(base.join("a.txt").as_path()), "seta cima");
+        assert_eq!(app.primary_selected().map(|p| p.as_path()), Some(base.join("a.txt").as_path()), "seta cima");
         key(&mut app, &ctx, &mut time, egui::Key::End, false);
-        assert_eq!(app.selected.as_deref(), Some(base.join("b.txt").as_path()), "End");
+        assert_eq!(app.primary_selected().map(|p| p.as_path()), Some(base.join("b.txt").as_path()), "End");
         key(&mut app, &ctx, &mut time, egui::Key::Home, false);
-        assert_eq!(app.selected.as_deref(), Some(base.join("a.txt").as_path()), "Home");
+        assert_eq!(app.primary_selected().map(|p| p.as_path()), Some(base.join("a.txt").as_path()), "Home");
         key(&mut app, &ctx, &mut time, egui::Key::H, true);
         assert!(app.show_hidden, "Ctrl+H mostra ocultos");
         assert_eq!(app.visible_entries().len(), 3);
@@ -3217,7 +3627,7 @@ mod interaction_tests {
         let (mut app, ctx, mut time) = make_app(&base);
         app.opener_cmd = Some(abridor);
         click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
-        assert_eq!(app.selected.as_deref(), Some(base.join("nota.txt").as_path()));
+        assert_eq!(app.primary_selected().map(|p| p.as_path()), Some(base.join("nota.txt").as_path()));
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
         // prévia de texto carregada no painel
@@ -3373,6 +3783,155 @@ mod interaction_tests {
             },
             "abriu com outro programa digitado",
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn frame_mod(
+        app: &mut Explora,
+        ctx: &egui::Context,
+        time: &mut f64,
+        events: Vec<egui::Event>,
+        modifiers: egui::Modifiers,
+    ) {
+        *time += 0.05;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0))),
+            time: Some(*time),
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.update_ui(ctx));
+    }
+
+    fn click_mod(
+        app: &mut Explora,
+        ctx: &egui::Context,
+        time: &mut f64,
+        pos: Pos2,
+        modifiers: egui::Modifiers,
+    ) {
+        frame_mod(app, ctx, time, vec![egui::Event::PointerMoved(pos)], modifiers);
+        for pressed in [true, false] {
+            frame_mod(
+                app,
+                ctx,
+                time,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers,
+                    },
+                ],
+                modifiers,
+            );
+        }
+    }
+
+    fn drag(
+        app: &mut Explora,
+        ctx: &egui::Context,
+        time: &mut f64,
+        from: Pos2,
+        to: Pos2,
+    ) {
+        let m = egui::Modifiers::default();
+        frame_mod(app, ctx, time, vec![egui::Event::PointerMoved(from)], m);
+        frame_mod(
+            app,
+            ctx,
+            time,
+            vec![
+                egui::Event::PointerMoved(from),
+                egui::Event::PointerButton {
+                    pos: from,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: m,
+                },
+            ],
+            m,
+        );
+        for step in 1..=8 {
+            let pos = from + (to - from) * (step as f32 / 8.0);
+            frame_mod(app, ctx, time, vec![egui::Event::PointerMoved(pos)], m);
+        }
+        frame_mod(
+            app,
+            ctx,
+            time,
+            vec![
+                egui::Event::PointerMoved(to),
+                egui::Event::PointerButton {
+                    pos: to,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: m,
+                },
+            ],
+            m,
+        );
+    }
+
+    #[test]
+    fn selecao_multipla_e_arrastar() {
+        let base = std::env::temp_dir().join(format!(
+            "explora-multi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(base.join("destino")).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(base.join(name), "x").unwrap();
+        }
+        let ctx = egui::Context::default();
+        crate::setup_style(&ctx);
+        let mut app = Explora::new(Some(base.clone()));
+        app.view = ViewMode::List;
+        app.trash_root = Some(base.join("lixeira-teste"));
+        let mut time = 0.0;
+        wait_loaded(&mut app, &ctx, &mut time);
+        assert_eq!(app.entries.len(), 4);
+        // Linhas: destino=164, a=202, b=240, c=278
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
+        assert_eq!(app.selected.len(), 1, "clique simples");
+        click_mod(&mut app, &ctx, &mut time, Pos2::new(420.0, 278.0), shift);
+        assert_eq!(app.selected.len(), 3, "shift seleciona o intervalo");
+        click_mod(&mut app, &ctx, &mut time, Pos2::new(420.0, 240.0), ctrl);
+        assert_eq!(app.selected.len(), 2, "ctrl alterna");
+        key(&mut app, &ctx, &mut time, egui::Key::A, true);
+        assert_eq!(app.selected.len(), 4, "ctrl+a seleciona tudo");
+
+        // Caixa de selecao no fundo: de (500,320) ate (300,190) pega a+b+c
+        drag(&mut app, &ctx, &mut time, Pos2::new(500.0, 320.0), Pos2::new(300.0, 210.0));
+        assert_eq!(app.selected.len(), 3, "caixa de selecao: {:?}", app.selected);
+
+        // Arrastar a.txt para a pasta destino move o arquivo
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
+        drag(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), Pos2::new(420.0, 164.0));
+        wait_until(&mut app, &ctx, &mut time, |a| !a.loading, "recarregar apos arrastar");
+        assert!(base.join("destino/a.txt").exists(), "arrastar moveu para destino");
+        assert!(!base.join("a.txt").exists(), "origem sumiu apos mover");
+
+        // Lixeira em lote + desfazer
+        key(&mut app, &ctx, &mut time, egui::Key::A, true);
+        key(&mut app, &ctx, &mut time, egui::Key::Delete, false);
+        key(&mut app, &ctx, &mut time, egui::Key::Enter, false);
+        wait_until(&mut app, &ctx, &mut time, |a| !a.loading, "recarregar apos lixeira");
+        assert!(!base.join("b.txt").exists() && !base.join("c.txt").exists(), "lote na lixeira");
+        key(&mut app, &ctx, &mut time, egui::Key::Z, true);
+        wait_until(&mut app, &ctx, &mut time, |a| !a.loading, "recarregar apos desfazer");
+        assert!(base.join("b.txt").exists() && base.join("c.txt").exists(), "desfazer restaurou o lote");
+
         let _ = fs::remove_dir_all(&base);
     }
 
