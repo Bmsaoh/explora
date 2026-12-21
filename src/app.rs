@@ -2013,12 +2013,7 @@ impl Explora {
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
-        self.sidebar_rail(ui, action);
-        return;
-        #[allow(unreachable_code)]
-        if self.sidebar_collapsed {
-            return;
-        }
+
         // Marca do app
         ui.horizontal(|ui| {
             let logo = Entry::folder(self.current.clone());
@@ -2029,12 +2024,6 @@ impl Explora {
                 ui.label(RichText::new(concat!("arquivos · v", env!("CARGO_PKG_VERSION"))).small().color(c_faint()));
             });
         });
-        if ui
-            .add(egui::Button::new("Recolher barra").min_size(Vec2::new(ui.available_width(), 28.0)))
-            .clicked()
-        {
-            self.sidebar_collapsed = true;
-        }
         ui.add_space(10.0);
 
         ui.label(RichText::new("LOCAIS").small().strong().color(c_faint()));
@@ -2763,38 +2752,6 @@ impl Explora {
     }
 
     fn details(&mut self, ui: &mut egui::Ui, entry: &Rc<Entry>, action: &mut Option<Action>) {
-        ui.add_space(6.0);
-        ui.vertical_centered(|ui| {
-            egui::Frame::new()
-                .fill(c_surface())
-                .stroke(egui::Stroke::new(1.0_f32, c_border()))
-                .corner_radius(16)
-                .inner_margin(egui::Margin::same(16))
-                .show(ui, |ui| {
-                    if !entry.is_dir && thumbs::is_image(&entry.path) {
-                        if let Some((tex, size)) = self.thumbs.get(&entry.path) {
-                            let (rect, _) = ui
-                                .allocate_exact_size(Vec2::new(190.0, 140.0), Sense::hover());
-                            thumbs::draw_cover(ui.painter(), rect, tex, size);
-                        } else {
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(84.0), Sense::hover());
-                            icon::draw_in(ui.painter(), rect, entry);
-                        }
-                    } else {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(84.0), Sense::hover());
-                        icon::draw_in(ui.painter(), rect, entry);
-                    }
-                });
-        });
-        ui.add_space(4.0);
-        ui.vertical_centered(|ui| {
-            ui.label(RichText::new(entry.name()).strong().size(16.0));
-            ui.weak(entry.type_label());
-        });
-        ui.add_space(8.0);
-        ui.separator();
-
         let mode = match &self.meta_cache {
             Some((p, m)) if p == &entry.path => *m,
             _ => {
@@ -2803,181 +2760,222 @@ impl Explora {
                 m
             }
         };
-        egui::Grid::new("detalhes")
-            .num_columns(2)
-            .spacing([10.0, 6.0])
-            .show(ui, |ui| {
-                ui.weak("Tamanho");
-                if entry.is_dir {
-                    let count = match &self.count_cache {
-                        Some((p, c)) if p == &entry.path => *c,
-                        _ => {
-                            let c = fs::read_dir(&entry.path).map(|r| r.count()).unwrap_or(0);
-                            self.count_cache = Some((entry.path.clone(), c));
-                            c
-                        }
-                    };
-                    ui.label(format!("{count} itens"));
-                } else {
-                    ui.label(format!(
-                        "{} ({} bytes)",
-                        fs_ops::human_size(entry.size),
-                        entry.size
-                    ));
-                }
-                ui.end_row();
-
-                ui.weak("Modificado");
-                ui.label(entry.date_label());
-                ui.end_row();
-
-                if let Some(mode) = mode {
-                    ui.weak("Permissões");
-                    ui.label(format!(
-                        "{} ({:o})",
-                        permission_string(mode),
-                        mode & 0o7777
-                    ));
-                    ui.end_row();
-                }
-
-                ui.weak("Caminho");
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(entry.path.display().to_string())
-                            .small()
-                            .monospace(),
-                    )
-                    .wrap(),
-                );
-                ui.end_row();
-            });
-
-        if entry.is_symlink {
-            if let Ok(target) = fs::read_link(&entry.path) {
-                ui.add_space(4.0);
-                ui.weak(format!("Aponta para: {}", target.display()));
-            }
-        }
-
-        // Prévia de arquivos de texto pequenos
-        if !entry.is_dir && entry.size <= 64 * 1024 && is_text_extension(entry.extension()) {
-            let preview = match &self.preview_cache {
-                Some((p, text)) if p == &entry.path => text.clone(),
-                _ => {
-                    let text = fs::read_to_string(&entry.path)
-                        .map(|t| t.chars().take(1500).collect::<String>())
-                        .unwrap_or_default();
-                    self.preview_cache = Some((entry.path.clone(), text.clone()));
-                    text
-                }
-            };
-            if !preview.trim().is_empty() {
-                ui.add_space(8.0);
-                ui.label(RichText::new("PRÉVIA").small().strong().color(c_faint()));
-                egui::Frame::new()
-                    .fill(c_bg())
-                    .stroke(egui::Stroke::new(1.0_f32, c_border()))
-                    .corner_radius(10)
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .max_height(170.0)
-                            .id_salt("previa")
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(preview).small().monospace());
-                            });
-                    });
-            }
-        }
-
-        ui.add_space(10.0);
-        ui.separator();
-        ui.vertical(|ui| {
-            if ui
-                .add_sized(
-                    [ui.available_width(), 36.0],
-                    egui::Button::new(
-                        RichText::new(if entry.is_dir { "Abrir pasta" } else { "Abrir" })
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(c_primary()),
-                )
-                .clicked()
-            {
-                *action = Some(Action::Open(entry.clone()));
-            }
-            let paths = self.action_paths(entry);
-            ui.horizontal(|ui| {
-                if ui.button("Copiar").clicked() {
-                    *action = Some(Action::Copy(paths.clone()));
-                }
-                if ui.button("Recortar").clicked() {
-                    *action = Some(Action::Cut(paths.clone()));
-                }
-                if ui.button("Renomear").clicked() {
-                    *action = Some(Action::Rename(entry.path.clone()));
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Copiar caminho").clicked() {
-                    *action = Some(Action::CopyPath(paths.clone()));
-                }
-                if ui.button("Lixeira").clicked() {
-                    *action = Some(Action::Delete(paths.clone()));
-                }
-            });
-        });
-        if let Some(mode) = mode {
-            ui.add_space(8.0);
-            ui.label(RichText::new("PERMISSÕES").small().strong().color(c_faint()));
-            let mut new_mode = mode & 0o777;
-            for (label, shift) in [("Dono", 6), ("Grupo", 3), ("Outros", 0)] {
-                ui.horizontal(|ui| {
-                    ui.label(label);
-                    for (bit, name) in [(4u32, "ler"), (2, "escrever"), (1, "executar")] {
-                        let mut on = new_mode & (bit << shift) != 0;
-                        if ui.checkbox(&mut on, name).changed() {
-                            if on {
-                                new_mode |= bit << shift;
+        ui.horizontal_top(|ui| {
+            // Prévia / ícone
+            ui.allocate_ui_with_layout(
+                Vec2::new(182.0, 150.0),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    egui::Frame::new()
+                        .fill(c_surface())
+                        .stroke(egui::Stroke::new(1.0_f32, c_border()))
+                        .corner_radius(14)
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            if !entry.is_dir && thumbs::is_image(&entry.path) {
+                                if let Some((tex, size)) = self.thumbs.get(&entry.path) {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(156.0, 118.0),
+                                        Sense::hover(),
+                                    );
+                                    thumbs::draw_cover(ui.painter(), rect, tex, size);
+                                } else {
+                                    let (rect, _) = ui
+                                        .allocate_exact_size(Vec2::splat(84.0), Sense::hover());
+                                    icon::draw_in(ui.painter(), rect, entry);
+                                }
                             } else {
-                                new_mode &= !(bit << shift);
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(84.0), Sense::hover());
+                                icon::draw_in(ui.painter(), rect, entry);
+                            }
+                        });
+                },
+            );
+            ui.add_space(10.0);
+            // Informações
+            ui.allocate_ui_with_layout(
+                Vec2::new(340.0, 150.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.label(RichText::new(entry.name()).strong().size(17.0));
+                    ui.weak(entry.type_label());
+                    ui.add_space(6.0);
+                    egui::Grid::new("detalhes")
+                        .num_columns(2)
+                        .spacing([12.0, 5.0])
+                        .show(ui, |ui| {
+                            ui.weak("Tamanho");
+                            if entry.is_dir {
+                                let count = match &self.count_cache {
+                                    Some((p, c)) if p == &entry.path => *c,
+                                    _ => {
+                                        let c = fs::read_dir(&entry.path)
+                                            .map(|r| r.count())
+                                            .unwrap_or(0);
+                                        self.count_cache = Some((entry.path.clone(), c));
+                                        c
+                                    }
+                                };
+                                ui.label(format!("{count} itens"));
+                            } else {
+                                ui.label(format!(
+                                    "{} ({} bytes)",
+                                    fs_ops::human_size(entry.size),
+                                    entry.size
+                                ));
+                            }
+                            ui.end_row();
+                            ui.weak("Modificado");
+                            ui.label(entry.date_label());
+                            ui.end_row();
+                            if let Some(mode) = mode {
+                                ui.weak("Permissões");
+                                ui.label(format!(
+                                    "{} ({:o})",
+                                    permission_string(mode),
+                                    mode & 0o7777
+                                ));
+                                ui.end_row();
+                            }
+                            ui.weak("Caminho");
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(entry.path.display().to_string())
+                                        .small()
+                                        .monospace(),
+                                )
+                                .wrap(),
+                            );
+                            ui.end_row();
+                        });
+                    if entry.is_symlink {
+                        if let Ok(target) = fs::read_link(&entry.path) {
+                            ui.weak(format!("Aponta para: {}", target.display()));
+                        }
+                    }
+                    if !entry.is_dir
+                        && entry.size <= 64 * 1024
+                        && is_text_extension(entry.extension())
+                    {
+                        let preview = match &self.preview_cache {
+                            Some((p, text)) if p == &entry.path => text.clone(),
+                            _ => {
+                                let text = fs::read_to_string(&entry.path)
+                                    .map(|t| t.chars().take(400).collect::<String>())
+                                    .unwrap_or_default();
+                                self.preview_cache = Some((entry.path.clone(), text.clone()));
+                                text
+                            }
+                        };
+                        if !preview.trim().is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(preview.lines().take(3).collect::<Vec<_>>().join("\n"))
+                                    .small()
+                                    .monospace()
+                                    .color(c_muted()),
+                            );
+                        }
+                    }
+                },
+            );
+            ui.add_space(10.0);
+            // Ações, permissões e programa padrão
+            ui.vertical(|ui| {
+                let paths = self.action_paths(entry);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized(
+                            [120.0, 36.0],
+                            egui::Button::new(
+                                RichText::new(if entry.is_dir { "Abrir pasta" } else { "Abrir" })
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(c_primary()),
+                        )
+                        .clicked()
+                    {
+                        *action = Some(Action::Open(entry.clone()));
+                    }
+                    if ui.button("Copiar").clicked() {
+                        *action = Some(Action::Copy(paths.clone()));
+                    }
+                    if ui.button("Recortar").clicked() {
+                        *action = Some(Action::Cut(paths.clone()));
+                    }
+                    if ui.button("Renomear").clicked() {
+                        *action = Some(Action::Rename(entry.path.clone()));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Copiar caminho").clicked() {
+                        *action = Some(Action::CopyPath(paths.clone()));
+                    }
+                    if ui.button("Lixeira").clicked() {
+                        *action = Some(Action::Delete(paths.clone()));
+                    }
+                });
+                if let Some(mode) = mode {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("PERMISSÕES").small().strong().color(c_faint()));
+                    let mut new_mode = mode & 0o777;
+                    ui.horizontal(|ui| {
+                        for (label, shift) in [("Dono", 6), ("Grupo", 3), ("Outros", 0)] {
+                            ui.vertical(|ui| {
+                                ui.label(label);
+                                for (bit, name) in
+                                    [(4u32, "ler"), (2, "escrever"), (1, "executar")]
+                                {
+                                    let mut on = new_mode & (bit << shift) != 0;
+                                    if ui.checkbox(&mut on, name).changed() {
+                                        if on {
+                                            new_mode |= bit << shift;
+                                        } else {
+                                            new_mode &= !(bit << shift);
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(14.0);
+                        }
+                    });
+                    if new_mode != mode & 0o777 {
+                        match set_permissions(&entry.path, new_mode) {
+                            Ok(()) => {
+                                self.meta_cache = None;
+                                self.status = format!("Permissões: {new_mode:o}");
+                            }
+                            Err(e) => {
+                                self.error =
+                                    Some(format!("Não foi possível mudar permissões: {e}"));
                             }
                         }
                     }
-                });
-            }
-            if new_mode != mode & 0o777 {
-                match set_permissions(&entry.path, new_mode) {
-                    Ok(()) => {
-                        self.meta_cache = None;
-                        self.status = format!("Permissões: {new_mode:o}");
-                    }
-                    Err(e) => {
-                        self.error = Some(format!("Não foi possível mudar permissões: {e}"));
+                }
+                if !entry.is_dir {
+                    let apps = self.apps_for(entry);
+                    if !apps.is_empty() {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("ABRIR SEMPRE COM")
+                                    .small()
+                                    .strong()
+                                    .color(c_faint()),
+                            );
+                            for app in &apps {
+                                if ui.button(&app.name).clicked() {
+                                    self.set_default_app(entry, app);
+                                }
+                            }
+                        });
                     }
                 }
-            }
-        }
-
-        if !entry.is_dir {
-            let apps = self.apps_for(entry);
-            if !apps.is_empty() {
-                ui.add_space(8.0);
-                ui.label(RichText::new("ABRIR SEMPRE COM").small().strong().color(c_faint()));
-                for app in &apps {
-                    if ui.button(&app.name).clicked() {
-                        self.set_default_app(entry, app);
-                    }
-                }
-            }
-        }
-
-
+            });
+        });
     }
-
-
 
     fn app_icon_texture(
         &mut self,
@@ -3465,10 +3463,10 @@ impl Explora {
                 });
             });
 
-        let collapsed = true;
+        let collapsed = false;
         egui::SidePanel::left("locais")
             .resizable(!collapsed)
-            .exact_width(64.0)
+            .default_width(228.0)
             .min_width(64.0)
             .frame(
                 egui::Frame::new()
@@ -3497,10 +3495,10 @@ impl Explora {
                     self.pane2_ui(ui, &mut action);
                 });
         } else if let Some(entry) = self.selected_entry() {
-            egui::SidePanel::right("detalhes")
+            egui::TopBottomPanel::bottom("detalhes")
                 .resizable(true)
-                .default_width(262.0)
-                .min_width(220.0)
+                .default_height(196.0)
+                .min_height(150.0)
                 .frame(
                     egui::Frame::new()
                         .fill(c_panel())
@@ -4187,14 +4185,14 @@ mod interaction_tests {
         assert!(app.clipboard.is_some(), "menu de contexto > Copiar deveria funcionar");
 
         // Clique no vazio desseleciona
-        click(&mut app, &ctx, &mut time, Pos2::new(500.0, 658.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(500.0, 500.0), egui::PointerButton::Primary);
         assert!(app.selected.is_empty(), "clique no vazio deveria desselecionar");
 
         // Grade: clique no primeiro cartão seleciona a pasta
         app.view = ViewMode::Grid;
         time += 0.016;
         frame(&mut app, &ctx, time, vec![]);
-        click(&mut app, &ctx, &mut time, Pos2::new(150.0, 228.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(315.0, 228.0), egui::PointerButton::Primary);
         assert_eq!(
             app.primary_selected().map(|p| p.as_path()),
             Some(pasta.as_path()),
@@ -4306,7 +4304,7 @@ mod interaction_tests {
 
         // Barra lateral: Pasta pessoal navega, Voltar retorna
         wait_loaded(&mut app, &ctx, &mut time);
-        click(&mut app, &ctx, &mut time, Pos2::new(32.0, 190.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(110.0, 243.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
         assert_eq!(app.current, fs_ops::home_dir(), "clique na lateral deveria navegar");
         click(&mut app, &ctx, &mut time, Pos2::new(30.0, 68.0), egui::PointerButton::Primary);
@@ -4539,7 +4537,7 @@ mod interaction_tests {
         assert_eq!(app.visible_entries()[0].name(), "a-pequeno.txt");
 
         // Cabeçalho NOME ordena por nome
-        click(&mut app, &ctx, &mut time, Pos2::new(150.0, 168.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(300.0, 168.0), egui::PointerButton::Primary);
         assert_eq!(app.sort_by, SortBy::Name, "cabeçalho NOME");
 
         // Busca sem resultado e Limpar
@@ -4700,13 +4698,13 @@ mod interaction_tests {
         wait_loaded(&mut app, &ctx, &mut time);
         assert_eq!(app.current, sub);
         // botão + do trilho
-        click(&mut app, &ctx, &mut time, Pos2::new(32.0, 286.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(110.0, 383.0), egui::PointerButton::Primary);
         assert!(app.favorites.contains(&sub), "favoritou: {:?}", app.favorites);
         // volta pra base pelo Subir e clica no favorito
         click(&mut app, &ctx, &mut time, Pos2::new(116.0, 68.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
         assert_eq!(app.current, base);
-        click(&mut app, &ctx, &mut time, Pos2::new(32.0, 286.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(110.0, 348.0), egui::PointerButton::Primary);
         wait_until(&mut app, &ctx, &mut time, |a| a.current == sub, "favorito navegou");
 
         // Terminal aqui abre na pasta atual
@@ -4795,20 +4793,20 @@ mod interaction_tests {
             "prévia do arquivo de texto"
         );
         // botão Copiar do painel
-        click(&mut app, &ctx, &mut time, Pos2::new(965.0, 638.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(952.0, 567.0), egui::PointerButton::Primary);
         assert!(app.clipboard.is_some(), "botão Copiar dos detalhes");
         // botão Copiar caminho
-        click(&mut app, &ctx, &mut time, Pos2::new(980.0, 678.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(847.0, 607.0), egui::PointerButton::Primary);
         assert_eq!(app.status, "Caminho copiado.", "botão Copiar caminho");
         // botão Abrir
-        click(&mut app, &ctx, &mut time, Pos2::new(1040.0, 608.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(847.0, 567.0), egui::PointerButton::Primary);
         wait_until(&mut app, &ctx, &mut time, |_| registro.exists(), "botão Abrir abriu");
         // botão Renomear abre diálogo, Escape fecha
-        click(&mut app, &ctx, &mut time, Pos2::new(1120.0, 638.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(1130.0, 567.0), egui::PointerButton::Primary);
         assert!(matches!(app.dialog, Dialog::Rename(_)), "botão Renomear");
         key(&mut app, &ctx, &mut time, egui::Key::Escape, false);
         // botão Lixeira abre confirmação, Escape fecha sem apagar
-        click(&mut app, &ctx, &mut time, Pos2::new(1075.0, 678.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(962.0, 607.0), egui::PointerButton::Primary);
         assert!(matches!(app.dialog, Dialog::Delete(_)), "botão Lixeira");
         key(&mut app, &ctx, &mut time, egui::Key::Escape, false);
         assert!(base.join("nota.txt").exists(), "Escape não apagou");
@@ -4825,20 +4823,20 @@ mod interaction_tests {
         app.favorites = vec![sub.clone()];
 
         // botão direito no vazio > Nova pasta
-        click(&mut app, &ctx, &mut time, Pos2::new(500.0, 538.0), egui::PointerButton::Secondary);
+        click(&mut app, &ctx, &mut time, Pos2::new(500.0, 470.0), egui::PointerButton::Secondary);
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
-        click(&mut app, &ctx, &mut time, Pos2::new(560.0, 563.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(560.0, 495.0), egui::PointerButton::Primary);
         assert!(matches!(app.dialog, Dialog::NewFolder), "menu de fundo > Nova pasta");
         key(&mut app, &ctx, &mut time, egui::Key::Escape, false);
 
         // copiar arquivo, menu de fundo > Colar aqui (mesma pasta = cópia)
         click(&mut app, &ctx, &mut time, Pos2::new(420.0, 240.0), egui::PointerButton::Primary);
         key(&mut app, &ctx, &mut time, egui::Key::C, true);
-        click(&mut app, &ctx, &mut time, Pos2::new(500.0, 538.0), egui::PointerButton::Secondary);
+        click(&mut app, &ctx, &mut time, Pos2::new(500.0, 470.0), egui::PointerButton::Secondary);
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
-        click(&mut app, &ctx, &mut time, Pos2::new(560.0, 613.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(560.0, 545.0), egui::PointerButton::Primary);
         wait_until(
             &mut app,
             &ctx,
@@ -4855,10 +4853,10 @@ mod interaction_tests {
         );
 
         // botão direito no favorito > Remover dos favoritos
-        click(&mut app, &ctx, &mut time, Pos2::new(32.0, 286.0), egui::PointerButton::Secondary);
+        click(&mut app, &ctx, &mut time, Pos2::new(110.0, 348.0), egui::PointerButton::Secondary);
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
-        click(&mut app, &ctx, &mut time, Pos2::new(112.0, 311.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(190.0, 373.0), egui::PointerButton::Primary);
         assert!(app.favorites.is_empty(), "removeu favorito: {:?}", app.favorites);
         let _ = fs::remove_dir_all(&base);
     }
