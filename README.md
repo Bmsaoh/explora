@@ -16,7 +16,7 @@ em **x86_64** e **ARM64**.
 [![Licença: MIT](https://img.shields.io/badge/licença-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](https://www.rust-lang.org)
 
-**[Página do projeto](https://bmsaoh.github.io/explora/)** ·
+**[Página do projeto](https://bmsaoh.github.io/explora/?v=170)** ·
 **[Baixar](https://github.com/Bmsaoh/explora/releases/latest)**
 
 </div>
