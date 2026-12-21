@@ -2527,7 +2527,8 @@ mod interaction_tests {
     }
 
     fn wait_loaded(app: &mut Explora, ctx: &egui::Context, time: &mut f64) {
-        for _ in 0..200 {
+        // Runner ARM do CI e lento: espera generosa para nao falhar a toa.
+        for _ in 0..1200 {
             *time += 0.016;
             frame(app, ctx, *time, vec![]);
             if !app.loading && app.entries_version > 0 {
@@ -2785,7 +2786,7 @@ mod interaction_tests {
         mut cond: impl FnMut(&Explora) -> bool,
         what: &str,
     ) {
-        for _ in 0..300 {
+        for _ in 0..1800 {
             if cond(app) {
                 return;
             }
