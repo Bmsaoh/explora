@@ -33,12 +33,12 @@ fn pick(dark: (u8, u8, u8), light: (u8, u8, u8)) -> Color32 {
     };
     Color32::from_rgb(c.0, c.1, c.2)
 }
-fn c_bg() -> Color32 { pick((16, 19, 25), (238, 241, 246)) }
-fn c_panel() -> Color32 { pick((21, 25, 34), (246, 248, 251)) }
-fn c_surface() -> Color32 { pick((28, 33, 44), (255, 255, 255)) }
-fn c_card() -> Color32 { pick((24, 29, 39), (255, 255, 255)) }
-fn c_hover() -> Color32 { pick((36, 43, 57), (226, 232, 242)) }
-fn c_border() -> Color32 { pick((42, 49, 63), (203, 211, 224)) }
+fn c_bg() -> Color32 { pick((18, 22, 31), (238, 241, 246)) }
+fn c_panel() -> Color32 { pick((23, 29, 41), (246, 248, 251)) }
+fn c_surface() -> Color32 { pick((28, 36, 51), (255, 255, 255)) }
+fn c_card() -> Color32 { pick((25, 32, 46), (255, 255, 255)) }
+fn c_hover() -> Color32 { pick((34, 43, 60), (226, 232, 242)) }
+fn c_border() -> Color32 { pick((38, 48, 67), (203, 211, 224)) }
 fn c_text() -> Color32 { pick((232, 238, 246), (28, 36, 48)) }
 fn c_muted() -> Color32 { pick((148, 160, 178), (92, 104, 122)) }
 fn c_faint() -> Color32 { pick((110, 121, 140), (122, 134, 152)) }
@@ -942,6 +942,11 @@ impl Explora {
                     let painter = ui.painter();
                     if selected {
                         painter.rect_filled(rect, 8.0, c_selected_bg());
+                        let bar = Rect::from_min_max(
+                            Pos2::new(rect.left(), rect.top() + 6.0),
+                            Pos2::new(rect.left() + 3.0, rect.bottom() - 6.0),
+                        );
+                        painter.rect_filled(bar, 2.0, c_accent());
                     } else if response.hovered() {
                         painter.rect_filled(rect, 8.0, c_hover());
                     }
