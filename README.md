@@ -86,7 +86,7 @@ sudo pacman -U explora-1.4.0-1-x86_64.pkg.tar.zst
 ```bash
 git clone https://github.com/Bmsaoh/explora.git
 cd explora
-./install.sh   # detecta pacman/apt/dnf/zypper, compila e instala em ~/.local
+bash install.sh   # detecta pacman/apt/dnf/zypper, compila e instala em ~/.local
 explora
 ```
 
