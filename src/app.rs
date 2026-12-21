@@ -241,7 +241,8 @@ pub struct Explora {
     count_cache: Option<(PathBuf, usize)>,
     entries_version: u64,
     visible_cache: Option<((u64, String, bool, SortBy, bool), Rc<Vec<Rc<Entry>>>)>,
-    saved_settings: (ViewMode, bool, SortBy, bool, bool),
+    saved_settings: (ViewMode, bool, SortBy, bool, bool, bool),
+    sidebar_collapsed: bool,
     light_theme: bool,
     recursive_search: bool,
     search_results: Option<Vec<Rc<Entry>>>,
@@ -308,7 +309,8 @@ impl Explora {
             ),
             _ => (home, HashSet::new()),
         };
-        let (view, show_hidden, sort_by, ascending, light_theme) = load_settings(&cfg_dir);
+        let (view, show_hidden, sort_by, ascending, light_theme, sidebar_collapsed) =
+            load_settings(&cfg_dir);
         let watch_target = Arc::new(Mutex::new(current.clone()));
         let egui_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
         let watch_rx = spawn_watcher(Arc::clone(&watch_target), Arc::clone(&egui_ctx));
@@ -349,7 +351,8 @@ impl Explora {
             count_cache: None,
             entries_version: 0,
             visible_cache: None,
-            saved_settings: (view, show_hidden, sort_by, ascending, light_theme),
+            saved_settings: (view, show_hidden, sort_by, ascending, light_theme, sidebar_collapsed),
+            sidebar_collapsed,
             light_theme,
             theme_applied: false,
             recursive_search: false,
@@ -1950,7 +1953,72 @@ impl Explora {
         }
     }
 
+
+    fn sidebar_rail(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+        ui.add_space(2.0);
+        let mut items: Vec<(String, PathBuf)> = self.places_cache.clone();
+        for mount in self.mounts.clone() {
+            items.push((
+                mount.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                mount,
+            ));
+        }
+        for favorite in self.favorites.clone() {
+            items.push((
+                favorite.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                favorite,
+            ));
+        }
+        for (label, path) in items {
+            let is_current = path == self.current;
+            let (rect, response) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
+            let painter = ui.painter().clone();
+            if is_current {
+                painter.rect_filled(rect, 10.0, c_selected_bg());
+            } else if response.hovered() {
+                painter.rect_filled(rect, 10.0, c_hover());
+            }
+            let entry = Entry::folder(path.clone());
+            let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(26.0));
+            icon::draw_in(&painter, icon_rect, &entry);
+            self.drop_targets.push((rect, path.clone()));
+            if response.clicked() {
+                *action = Some(Action::Navigate(path.clone()));
+            }
+            let fav_path = path.clone();
+            let is_fav = self.favorites.contains(&path);
+            if is_fav {
+                response.context_menu(|ui| {
+                    if ui.button("Remover dos favoritos").clicked() {
+                        *action = Some(Action::RemoveFavorite(fav_path.clone()));
+                        ui.close_menu();
+                    }
+                });
+            }
+            response.on_hover_text(label);
+            ui.add_space(4.0);
+        }
+        let already = self.favorites.contains(&self.current);
+        if ui
+            .add_enabled(
+                !already,
+                egui::Button::new("+").min_size(Vec2::new(ui.available_width(), 40.0)),
+            )
+            .on_hover_text("Favoritar pasta atual")
+            .clicked()
+        {
+            *action = Some(Action::AddFavorite(self.current.clone()));
+        }
+    }
+
     fn sidebar(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+        self.sidebar_rail(ui, action);
+        return;
+        #[allow(unreachable_code)]
+        if self.sidebar_collapsed {
+            return;
+        }
         // Marca do app
         ui.horizontal(|ui| {
             let logo = Entry::folder(self.current.clone());
@@ -1961,6 +2029,12 @@ impl Explora {
                 ui.label(RichText::new(concat!("arquivos · v", env!("CARGO_PKG_VERSION"))).small().color(c_faint()));
             });
         });
+        if ui
+            .add(egui::Button::new("Recolher barra").min_size(Vec2::new(ui.available_width(), 28.0)))
+            .clicked()
+        {
+            self.sidebar_collapsed = true;
+        }
         ui.add_space(10.0);
 
         ui.label(RichText::new("LOCAIS").small().strong().color(c_faint()));
@@ -3391,10 +3465,11 @@ impl Explora {
                 });
             });
 
+        let collapsed = true;
         egui::SidePanel::left("locais")
-            .resizable(true)
-            .default_width(228.0)
-            .min_width(170.0)
+            .resizable(!collapsed)
+            .exact_width(64.0)
+            .min_width(64.0)
             .frame(
                 egui::Frame::new()
                     .fill(c_panel())
@@ -3616,7 +3691,7 @@ impl Explora {
         }
 
         // Persiste preferências quando mudam
-        let current_settings = (self.view, self.show_hidden, self.sort_by, self.ascending, self.light_theme);
+        let current_settings = (self.view, self.show_hidden, self.sort_by, self.ascending, self.light_theme, self.sidebar_collapsed);
         if current_settings != self.saved_settings {
             save_settings(&self.config_dir, current_settings);
             self.saved_settings = current_settings;
@@ -3672,12 +3747,13 @@ fn config_dir() -> PathBuf {
         .join("explora")
 }
 
-fn load_settings(dir: &Path) -> (ViewMode, bool, SortBy, bool, bool) {
+fn load_settings(dir: &Path) -> (ViewMode, bool, SortBy, bool, bool, bool) {
     let mut view = ViewMode::List;
     let mut hidden = false;
     let mut sort = SortBy::Name;
     let mut ascending = true;
     let mut light = false;
+    let mut collapsed = false;
     if let Ok(content) = fs::read_to_string(dir.join("config.txt")) {
         for line in content.lines() {
             let Some((key, value)) = line.split_once('=') else {
@@ -3689,23 +3765,25 @@ fn load_settings(dir: &Path) -> (ViewMode, bool, SortBy, bool, bool) {
                 ("ordenar", v) => sort = SortBy::from_str(v),
                 ("direcao", "decrescente") => ascending = false,
                 ("tema", "claro") => light = true,
+                ("barra", "recolhida") => collapsed = true,
                 _ => {}
             }
         }
     }
-    (view, hidden, sort, ascending, light)
+    (view, hidden, sort, ascending, light, collapsed)
 }
 
-fn save_settings(dir: &Path, settings: (ViewMode, bool, SortBy, bool, bool)) {
+fn save_settings(dir: &Path, settings: (ViewMode, bool, SortBy, bool, bool, bool)) {
     let dir = dir.to_path_buf();
     if fs::create_dir_all(&dir).is_ok() {
         let content = format!(
-            "visao={}\nocultos={}\nordenar={}\ndirecao={}\ntema={}\n",
+            "visao={}\nocultos={}\nordenar={}\ndirecao={}\ntema={}\nbarra={}\n",
             if settings.0 == ViewMode::Grid { "grade" } else { "lista" },
             if settings.1 { "sim" } else { "nao" },
             settings.2.as_str(),
             if settings.3 { "crescente" } else { "decrescente" },
             if settings.4 { "claro" } else { "escuro" },
+            if settings.5 { "recolhida" } else { "expandida" },
         );
         let _ = fs::write(dir.join("config.txt"), content);
     }
@@ -4116,7 +4194,7 @@ mod interaction_tests {
         app.view = ViewMode::Grid;
         time += 0.016;
         frame(&mut app, &ctx, time, vec![]);
-        click(&mut app, &ctx, &mut time, Pos2::new(315.0, 228.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(150.0, 228.0), egui::PointerButton::Primary);
         assert_eq!(
             app.primary_selected().map(|p| p.as_path()),
             Some(pasta.as_path()),
@@ -4228,7 +4306,7 @@ mod interaction_tests {
 
         // Barra lateral: Pasta pessoal navega, Voltar retorna
         wait_loaded(&mut app, &ctx, &mut time);
-        click(&mut app, &ctx, &mut time, Pos2::new(110.0, 243.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(32.0, 190.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
         assert_eq!(app.current, fs_ops::home_dir(), "clique na lateral deveria navegar");
         click(&mut app, &ctx, &mut time, Pos2::new(30.0, 68.0), egui::PointerButton::Primary);
@@ -4461,7 +4539,7 @@ mod interaction_tests {
         assert_eq!(app.visible_entries()[0].name(), "a-pequeno.txt");
 
         // Cabeçalho NOME ordena por nome
-        click(&mut app, &ctx, &mut time, Pos2::new(300.0, 168.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(150.0, 168.0), egui::PointerButton::Primary);
         assert_eq!(app.sort_by, SortBy::Name, "cabeçalho NOME");
 
         // Busca sem resultado e Limpar
@@ -4621,14 +4699,14 @@ mod interaction_tests {
         click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
         assert_eq!(app.current, sub);
-        // botão Favoritar pasta atual (lateral: 1 lugar, sem favoritos ainda)
-        click(&mut app, &ctx, &mut time, Pos2::new(110.0, 383.0), egui::PointerButton::Primary);
+        // botão + do trilho
+        click(&mut app, &ctx, &mut time, Pos2::new(32.0, 286.0), egui::PointerButton::Primary);
         assert!(app.favorites.contains(&sub), "favoritou: {:?}", app.favorites);
         // volta pra base pelo Subir e clica no favorito
         click(&mut app, &ctx, &mut time, Pos2::new(116.0, 68.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
         assert_eq!(app.current, base);
-        click(&mut app, &ctx, &mut time, Pos2::new(110.0, 348.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(32.0, 286.0), egui::PointerButton::Primary);
         wait_until(&mut app, &ctx, &mut time, |a| a.current == sub, "favorito navegou");
 
         // Terminal aqui abre na pasta atual
@@ -4777,10 +4855,10 @@ mod interaction_tests {
         );
 
         // botão direito no favorito > Remover dos favoritos
-        click(&mut app, &ctx, &mut time, Pos2::new(110.0, 348.0), egui::PointerButton::Secondary);
+        click(&mut app, &ctx, &mut time, Pos2::new(32.0, 286.0), egui::PointerButton::Secondary);
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
-        click(&mut app, &ctx, &mut time, Pos2::new(190.0, 373.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(112.0, 311.0), egui::PointerButton::Primary);
         assert!(app.favorites.is_empty(), "removeu favorito: {:?}", app.favorites);
         let _ = fs::remove_dir_all(&base);
     }
