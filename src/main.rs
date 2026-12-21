@@ -3,6 +3,7 @@
 //! Uso: `explora [pasta-ou-arquivo]`
 
 mod app;
+mod font_data;
 mod icon_data;
 mod fs_ops;
 mod icon;
@@ -49,6 +50,7 @@ fn main() -> eframe::Result<()> {
 
     // Quem roda pelo AppImage nunca instalou o icone no tema do sistema,
     // entao o menu mostra o generico. O app instala o proprio icone.
+    std::thread::spawn(|| {
     if let Some(home) = std::env::var_os("HOME") {
         // Gerenciadores de AppImage (ex.: Shelly) criam a entrada do menu
         // com Icon=<nome do arquivo AppImage>, entao instala com esse
@@ -76,6 +78,7 @@ fn main() -> eframe::Result<()> {
             refresh_icon_caches(&home);
         }
     }
+    });
 
     let start = std::env::args_os()
         .nth(1)
@@ -154,15 +157,16 @@ fn setup_style(ctx: &egui::Context) {
     visuals.widgets.open.corner_radius = radius;
     ctx.set_visuals(visuals);
 
-    // Fontes padrao do egui trazem emoji + mono que nao usamos e pesam
-    // no atlas de glifos. Fica so a proporcional.
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.retain(|name, _| name == "Ubuntu-Light");
-    for family in fonts.families.values_mut() {
-        family.retain(|name| name == "Ubuntu-Light");
-        if family.is_empty() {
-            family.push("Ubuntu-Light".to_owned());
-        }
+    // So a fonte que a interface usa (antes vinham 4 embutidas).
+    let mut fonts = egui::FontDefinitions::empty();
+    fonts.font_data.insert(
+        "Ubuntu-Light".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(font_data::UBUNTU_LIGHT)),
+    );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .insert(family, vec!["Ubuntu-Light".to_owned()]);
     }
     ctx.set_fonts(fonts);
     ctx.options_mut(|o| o.preload_font_glyphs = false);

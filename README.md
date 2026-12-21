@@ -28,7 +28,7 @@ em **x86_64** e **ARM64**.
 | | Explora | Dolphin (KDE) |
 |---|---|---|
 | Memória (medido no KDE) | **75 MiB** | 93 MiB |
-| Tamanho do AppImage | **~5 MB** | — |
+| Tamanho do AppImage | **~4 MB** | — |
 | Dependências de interface | nenhuma (OpenGL direto) | KDE Frameworks + Qt |
 | Pasta com 20.000 arquivos | abre sem travar (lista virtualizada) | abre sem travar |
 | Arquiteturas | x86_64 e **ARM64** | x86_64 e ARM64 |
@@ -148,7 +148,7 @@ explora
 
 Medido no desenvolvimento (VM Ubuntu, renderização por software):
 
-- Listar pasta com **20.000 arquivos**: ~28 ms
+- Listar pasta com **20.000 arquivos**: ~40 ms
 - Memória numa pasta normal: **75 MiB** no KDE (monitor do sistema),
   contra 93 MiB do Dolphin na mesma máquina
 - Pasta com 20.000 arquivos soma só ~9 MiB sobre a base

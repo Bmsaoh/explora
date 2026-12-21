@@ -6,21 +6,28 @@ use eframe::egui::{self, Color32, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use crate::fs_ops::Entry;
 
 pub fn category_color(extension: &str) -> Color32 {
-    match extension {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "avif" => {
-            Color32::from_rgb(46, 160, 90) // imagem: verde
-        }
-        "mp4" | "mkv" | "webm" | "avi" | "mov" => Color32::from_rgb(200, 70, 70), // vídeo
-        "mp3" | "flac" | "ogg" | "wav" | "opus" | "m4a" => Color32::from_rgb(140, 90, 200),
-        "zip" | "tar" | "gz" | "xz" | "bz2" | "zst" | "7z" | "rar" | "iso" => {
-            Color32::from_rgb(220, 140, 40) // compactado / imagem de disco
-        }
-        "rs" | "py" | "js" | "ts" | "c" | "h" | "cpp" | "java" | "go" | "sh" | "html"
-        | "css" | "json" | "toml" | "yaml" | "yml" => Color32::from_rgb(60, 120, 220),
-        "pdf" => Color32::from_rgb(190, 50, 50),
-        "md" | "txt" | "log" => Color32::from_rgb(120, 130, 145),
-        "apk" | "exe" | "bin" | "run" | "appimage" => Color32::from_rgb(30, 160, 160),
-        _ => Color32::from_rgb(100, 110, 125),
+    let is = |list: &[&str]| list.iter().any(|e| extension.eq_ignore_ascii_case(e));
+    if is(&["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif"]) {
+        Color32::from_rgb(46, 160, 90) // imagem: verde
+    } else if is(&["mp4", "mkv", "webm", "avi", "mov"]) {
+        Color32::from_rgb(200, 70, 70) // video
+    } else if is(&["mp3", "flac", "ogg", "wav", "opus", "m4a"]) {
+        Color32::from_rgb(140, 90, 200)
+    } else if is(&["zip", "tar", "gz", "xz", "bz2", "zst", "7z", "rar", "iso"]) {
+        Color32::from_rgb(220, 140, 40) // compactado / imagem de disco
+    } else if is(&[
+        "rs", "py", "js", "ts", "c", "h", "cpp", "java", "go", "sh", "html", "css", "json",
+        "toml", "yaml", "yml",
+    ]) {
+        Color32::from_rgb(60, 120, 220)
+    } else if is(&["pdf"]) {
+        Color32::from_rgb(190, 50, 50)
+    } else if is(&["md", "txt", "log"]) {
+        Color32::from_rgb(120, 130, 145)
+    } else if is(&["apk", "exe", "bin", "run", "appimage"]) {
+        Color32::from_rgb(30, 160, 160)
+    } else {
+        Color32::from_rgb(100, 110, 125)
     }
 }
 
@@ -35,7 +42,7 @@ pub fn draw_in(painter: &egui::Painter, rect: Rect, entry: &Entry) {
     if entry.is_dir {
         draw_folder(painter, rect);
     } else {
-        draw_file(painter, rect, &entry.extension);
+        draw_file(painter, rect, entry.extension());
     }
     if entry.is_symlink {
         // Seta de atalho no canto inferior direito.

@@ -507,8 +507,10 @@ impl Explora {
                 SortBy::Size => a.size.cmp(&b.size),
                 SortBy::Modified => a.modified.cmp(&b.modified),
                 SortBy::Type => a
-                    .extension
-                    .cmp(&b.extension)
+                    .extension()
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .cmp(b.extension().chars().flat_map(char::to_lowercase))
                     .then_with(|| fs_ops::natural_cmp(&a.name_lower, &b.name_lower)),
             };
             if ascending {
@@ -1600,18 +1602,18 @@ impl Explora {
                 FontId::proportional(14.5),
                 text_color,
             );
-            let size_text = &entry.size_label;
+            let size_text = entry.size_label();
             painter.text(
                 Pos2::new(rect.right() - 250.0, rect.center().y),
                 Align2::LEFT_CENTER,
-                size_text,
+                &size_text,
                 FontId::proportional(13.0),
                 MUTED,
             );
             painter.text(
                 Pos2::new(rect.right() - 140.0, rect.center().y),
                 Align2::LEFT_CENTER,
-                &entry.date_label,
+                &entry.date_label(),
                 FontId::proportional(13.0),
                 MUTED,
             );
@@ -1705,14 +1707,14 @@ impl Explora {
                     .galley(name_pos, galley, Color32::WHITE);
 
                 let detail = if entry.is_dir {
-                    "Pasta"
+                    "Pasta".to_owned()
                 } else {
-                    &entry.size_label
+                    entry.size_label()
                 };
                 painter.text(
                     Pos2::new(rect.center().x, rect.bottom() - 12.0),
                     Align2::CENTER_CENTER,
-                    detail,
+                    &detail,
                     FontId::proportional(11.5),
                     MUTED,
                 );
@@ -1790,7 +1792,7 @@ impl Explora {
                 ui.end_row();
 
                 ui.weak("Modificado");
-                ui.label(&entry.date_label);
+                ui.label(entry.date_label());
                 ui.end_row();
 
                 if let Some(mode) = mode {
@@ -1823,7 +1825,7 @@ impl Explora {
         }
 
         // Prévia de arquivos de texto pequenos
-        if !entry.is_dir && entry.size <= 64 * 1024 && is_text_extension(&entry.extension) {
+        if !entry.is_dir && entry.size <= 64 * 1024 && is_text_extension(entry.extension()) {
             let preview = match &self.preview_cache {
                 Some((p, text)) if p == &entry.path => text.clone(),
                 _ => {
@@ -2226,12 +2228,13 @@ fn permission_string(mode: u32) -> String {
 }
 
 fn is_text_extension(extension: &str) -> bool {
-    matches!(
-        extension,
-        "txt" | "md" | "rs" | "py" | "js" | "ts" | "c" | "h" | "cpp" | "java" | "go" | "sh"
-            | "html" | "css" | "json" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf"
-            | "log" | "csv" | "xml" | "desktop" | ""
-    )
+    [
+        "txt", "md", "rs", "py", "js", "ts", "c", "h", "cpp", "java", "go", "sh", "html",
+        "css", "json", "toml", "yaml", "yml", "ini", "cfg", "conf", "log", "csv", "xml",
+        "desktop", "",
+    ]
+    .iter()
+    .any(|e| extension.eq_ignore_ascii_case(e))
 }
 
 fn config_dir() -> PathBuf {

@@ -1,6 +1,6 @@
 [package]
 name = "explora"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2021"
 description = "Explora — explorador de arquivos gráfico, leve e rápido, em Rust para Linux (x86_64 e ARM64)"
 license = "MIT"
@@ -8,13 +8,13 @@ license = "MIT"
 [dependencies]
 # Interface gráfica imediata, com renderização OpenGL (glow).
 # Funciona em Wayland e X11, sem depender de GTK ou Qt.
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "x11", "wayland"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 libc = "0.2"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"

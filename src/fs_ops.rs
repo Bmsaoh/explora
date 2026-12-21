@@ -15,10 +15,9 @@ pub struct Entry {
     pub is_symlink: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
-    pub extension: String,
-    /// Rótulos prontos para a interface (não formatar a cada quadro).
-    pub size_label: String,
-    pub date_label: String,
+    // Sem extensao/rotulos pre-computados: eram 3 alocacoes por arquivo
+    // (60 mil numa pasta de 20 mil). Extensao sai do nome e os rotulos
+    // sao formatados so para as linhas visiveis.
 }
 
 impl Entry {
@@ -31,10 +30,27 @@ impl Entry {
             is_symlink: false,
             size: 0,
             modified: None,
-            extension: String::new(),
-            size_label: "—".to_owned(),
-            date_label: "—".to_owned(),
         }
+    }
+
+    /// Extensao sem ponto, direto do nome (sem alocar).
+    pub fn extension(&self) -> &str {
+        match self.name.rfind('.') {
+            Some(i) if i > 0 => &self.name[i + 1..],
+            _ => "",
+        }
+    }
+
+    pub fn size_label(&self) -> String {
+        if self.is_dir {
+            "—".to_owned()
+        } else {
+            human_size(self.size)
+        }
+    }
+
+    pub fn date_label(&self) -> String {
+        format_date(self.modified)
     }
 
     pub fn type_label(&self) -> String {
@@ -44,10 +60,10 @@ impl Entry {
             } else {
                 "Pasta".to_owned()
             }
-        } else if self.extension.is_empty() {
+        } else if self.extension().is_empty() {
             "Arquivo".to_owned()
         } else {
-            format!("Arquivo .{}", self.extension)
+            format!("Arquivo .{}", self.extension())
         }
     }
 }
@@ -106,25 +122,14 @@ fn entry_from(item: &fs::DirEntry) -> Entry {
         ),
         None => (false, 0, None),
     };
-    let extension = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
     Entry {
         name_lower: name.to_lowercase(),
-        size_label: if is_dir {
-            "—".to_owned()
-        } else {
-            human_size(size)
-        },
-        date_label: format_date(modified),
         path,
         name,
         is_dir,
         is_symlink,
         size,
         modified,
-        extension,
     }
 }
 
