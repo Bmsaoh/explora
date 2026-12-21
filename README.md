@@ -105,6 +105,7 @@ explora
   instalados que abrem aquele tipo de arquivo), Outro programa...,
   copiar, recortar, colar, duplicar, renomear, copiar caminho,
   favoritar, terminal aqui
+- **Abas**: várias pastas abertas ao mesmo tempo (`Ctrl+T` nova, `Ctrl+W` fecha, `Ctrl+Tab` alterna); arraste arquivos para outra aba para mover
 - **Miniaturas de imagens** (PNG, JPEG, GIF, WebP, BMP) na grade, na lista e no painel de detalhes, com cache em disco e teto de memória
 - **Seleção múltipla**: `Ctrl+clique`, `Shift+clique`, caixa de seleção
   arrastando no fundo, `Ctrl+A` — copiar, mover, duplicar e lixeira em lote
@@ -134,7 +135,10 @@ explora
 | `Shift+setas` | Estender a seleção |
 | `Ctrl+D` | Duplicar |
 | `Ctrl+Z` | Desfazer (restaurar da lixeira) |
-| `Ctrl+T` | Terminal aqui |
+| `Ctrl+T` | Nova aba |
+| `Ctrl+W` | Fechar aba |
+| `Ctrl+Tab` | Próxima aba |
+| `Ctrl+Alt+T` | Terminal aqui |
 | `F2` | Renomear |
 | `Delete` | Mover para a lixeira |
 | `F5` | Atualizar |

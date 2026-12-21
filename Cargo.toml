@@ -1,6 +1,6 @@
 [package]
 name = "explora"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
 description = "Explora — explorador de arquivos gráfico, leve e rápido, em Rust para Linux (x86_64 e ARM64)"
 license = "MIT"

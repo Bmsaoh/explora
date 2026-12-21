@@ -129,6 +129,18 @@ struct Job {
     rx: Receiver<JobOutcome>,
 }
 
+/// Estado guardado de uma aba inativa.
+#[derive(Clone)]
+struct TabState {
+    current: PathBuf,
+    entries: Vec<Rc<Entry>>,
+    selected: HashSet<PathBuf>,
+    anchor: Option<PathBuf>,
+    history: Vec<PathBuf>,
+    history_index: usize,
+    search: String,
+}
+
 pub struct Explora {
     current: PathBuf,
     entries: Vec<Rc<Entry>>,
@@ -194,6 +206,8 @@ pub struct Explora {
     last_click: Option<(PathBuf, f64)>,
     apps_cache: Option<(String, Vec<fs_ops::DesktopApp>)>,
     thumbs: Thumbs,
+    tabs: Vec<TabState>,
+    active_tab: usize,
     applications_dirs: Option<Vec<PathBuf>>,
 }
 
@@ -278,6 +292,8 @@ impl Explora {
             last_click: None,
             apps_cache: None,
             thumbs: Thumbs::new(Arc::clone(&egui_ctx)),
+            tabs: Vec::new(),
+            active_tab: 0,
             applications_dirs: None,
         };
         app.reload();
@@ -468,6 +484,154 @@ impl Explora {
                 self.error = Some(format!("Falha na operação: {e}"));
                 self.reload();
             }
+        }
+    }
+
+
+    fn snapshot_tab(&self) -> TabState {
+        TabState {
+            current: self.current.clone(),
+            entries: self.entries.clone(),
+            selected: self.selected.clone(),
+            anchor: self.anchor.clone(),
+            history: self.history.clone(),
+            history_index: self.history_index,
+            search: self.search.clone(),
+        }
+    }
+
+    fn restore_tab(&mut self, tab: TabState) {
+        self.current = tab.current;
+        self.entries = tab.entries;
+        self.selected = tab.selected;
+        self.anchor = tab.anchor;
+        self.history = tab.history;
+        self.history_index = tab.history_index;
+        self.search = tab.search;
+        self.entries_version += 1;
+        self.visible_cache = None;
+        self.free_cache = None;
+        self.reload();
+    }
+
+    /// Garante que a lista de abas reflita a aba ativa atual.
+    fn sync_tabs(&mut self) {
+        if self.tabs.is_empty() {
+            self.tabs.push(self.snapshot_tab());
+            self.active_tab = 0;
+        } else if self.active_tab < self.tabs.len() {
+            self.tabs[self.active_tab] = self.snapshot_tab();
+        }
+    }
+
+    fn new_tab(&mut self, path: PathBuf) {
+        self.sync_tabs();
+        let tab = TabState {
+            current: path.clone(),
+            entries: Vec::new(),
+            selected: HashSet::new(),
+            anchor: None,
+            history: vec![path],
+            history_index: 0,
+            search: String::new(),
+        };
+        self.tabs.push(tab.clone());
+        self.active_tab = self.tabs.len() - 1;
+        self.restore_tab(tab);
+    }
+
+    fn switch_tab(&mut self, index: usize) {
+        self.sync_tabs();
+        if index >= self.tabs.len() || index == self.active_tab {
+            return;
+        }
+        self.active_tab = index;
+        let tab = self.tabs[index].clone();
+        self.restore_tab(tab);
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        self.sync_tabs();
+        if self.tabs.len() <= 1 || index >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(index);
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        } else if index < self.active_tab {
+            self.active_tab -= 1;
+            return; // aba ativa nao mudou de conteudo
+        } else if index != self.active_tab {
+            return;
+        }
+        let tab = self.tabs[self.active_tab].clone();
+        self.restore_tab(tab);
+    }
+
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        self.sync_tabs();
+        let mut switch: Option<usize> = None;
+        let mut close: Option<usize> = None;
+        let mut new = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (i, tab) in self.tabs.iter().enumerate() {
+                let name = tab
+                    .current
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "/".to_owned());
+                let active = i == self.active_tab;
+                let fill = if active { ACCENT } else { Color32::from_rgb(35, 42, 56) };
+                let (rect, response) = ui.allocate_exact_size(
+                    Vec2::new(150.0, 28.0),
+                    Sense::click(),
+                );
+                self.drop_targets.push((rect, tab.current.clone()));
+                let painter = ui.painter();
+                painter.rect_filled(rect, 8.0, fill);
+                painter.text(
+                    Pos2::new(rect.left() + 10.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    truncate(&name, 16),
+                    egui::FontId::proportional(13.0),
+                    if active { Color32::WHITE } else { TEXT },
+                );
+                let close_rect = Rect::from_center_size(
+                    Pos2::new(rect.right() - 14.0, rect.center().y),
+                    Vec2::splat(16.0),
+                );
+                painter.text(
+                    close_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "×",
+                    egui::FontId::proportional(14.0),
+                    if active { Color32::WHITE } else { MUTED },
+                );
+                if response.clicked() {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        if close_rect.contains(pos) {
+                            close = Some(i);
+                        } else {
+                            switch = Some(i);
+                        }
+                    }
+                }
+                if response.middle_clicked() {
+                    close = Some(i);
+                }
+            }
+            if ui.button("+").on_hover_text("Nova aba (Ctrl+T)").clicked() {
+                new = true;
+            }
+        });
+        if let Some(i) = close {
+            self.close_tab(i);
+        } else if let Some(i) = switch {
+            self.switch_tab(i);
+        } else if new {
+            let path = self.current.clone();
+            self.new_tab(path);
         }
     }
 
@@ -1129,7 +1293,7 @@ impl Explora {
             focused,
             Some(id) if id == Id::new("search") || id == Id::new("path_input") || id == Id::new("dialog_input")
         );
-        let (ctrl_l, ctrl_f, ctrl_h, f5, alt_left, alt_right, alt_up, backspace, delete, f2, enter, escape, ctrl_c, ctrl_x, ctrl_v, ctrl_t, ctrl_d, ctrl_z, ctrl_a, shift_held, down, up, right, left, page_down, page_up, home_key, end_key) =
+        let (ctrl_l, ctrl_f, ctrl_h, f5, alt_left, alt_right, alt_up, backspace, delete, f2, enter, escape, ctrl_c, ctrl_x, ctrl_v, ctrl_t, ctrl_w, ctrl_tab, ctrl_alt_t, ctrl_d, ctrl_z, ctrl_a, shift_held, down, up, right, left, page_down, page_up, home_key, end_key) =
             ctx.input(|i| {
                 let ctrl = i.modifiers.ctrl;
                 (
@@ -1148,7 +1312,10 @@ impl Explora {
                     ctrl && i.key_pressed(Key::C),
                     ctrl && i.key_pressed(Key::X),
                     ctrl && i.key_pressed(Key::V),
-                    ctrl && i.key_pressed(Key::T),
+                    ctrl && !i.modifiers.alt && i.key_pressed(Key::T),
+                    ctrl && i.key_pressed(Key::W),
+                    ctrl && i.key_pressed(Key::Tab),
+                    ctrl && i.modifiers.alt && i.key_pressed(Key::T),
                     ctrl && i.key_pressed(Key::D),
                     ctrl && i.key_pressed(Key::Z),
                     ctrl && i.key_pressed(Key::A),
@@ -1200,6 +1367,18 @@ impl Explora {
         } else if alt_up {
             *action = Some(Action::Up);
         } else if ctrl_t {
+            let path = self.current.clone();
+            self.new_tab(path);
+        } else if ctrl_w {
+            let index = self.active_tab;
+            self.close_tab(index);
+        } else if ctrl_tab {
+            self.sync_tabs();
+            if !self.tabs.is_empty() {
+                let next = (self.active_tab + 1) % self.tabs.len();
+                self.switch_tab(next);
+            }
+        } else if ctrl_alt_t {
             *action = Some(Action::OpenTerminal);
         } else if ctrl_v {
             *action = Some(Action::Paste);
@@ -1585,7 +1764,7 @@ impl Explora {
             {
                 *action = Some(Action::Paste);
             }
-            if ui.button("Terminal aqui").on_hover_text("Ctrl+T").clicked() {
+            if ui.button("Terminal aqui").on_hover_text("Ctrl+Alt+T").clicked() {
                 *action = Some(Action::OpenTerminal);
             }
         });
@@ -2331,6 +2510,16 @@ impl Explora {
         let visible = self.visible_entries();
         self.keyboard(ctx, &mut action, &visible);
 
+        egui::TopBottomPanel::top("abas")
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(12, 5)),
+            )
+            .show(ctx, |ui| {
+                self.tab_bar(ui);
+            });
+
         egui::TopBottomPanel::top("barra")
             .frame(
                 egui::Frame::new()
@@ -2535,7 +2724,7 @@ impl Explora {
             if pressed && self.dialog == Dialog::None && !self.dragging {
                 if let Some(pos) = pos {
                     let over_item = self.item_rects.iter().any(|(r, _)| r.contains(pos));
-                    let in_central = pos.x > 240.0 && pos.y > 70.0 && pos.y < 720.0;
+                    let in_central = pos.x > 240.0 && pos.y > 108.0 && pos.y < 720.0;
                     if in_central && !over_item {
                         self.band_start = Some(pos);
                         self.band_base = if ctrl {
@@ -2789,6 +2978,16 @@ fn compute_places() -> Vec<(String, PathBuf)> {
 /// Observa a pasta atual com inotify e avisa quando algo muda nela,
 /// para a lista se atualizar sozinha (como Dolphin/Nautilus/Thunar)
 /// sem polling e sem precisar apertar F5.
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        let mut out: String = text.chars().take(max - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
 fn spawn_watcher(
     target: Arc<Mutex<PathBuf>>,
     ctx_holder: Arc<Mutex<Option<egui::Context>>>,
@@ -3036,7 +3235,7 @@ mod interaction_tests {
         assert_eq!(app.entries.len(), 2);
 
         // Clique simples na primeira linha (pasta-a) seleciona
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
         assert_eq!(
             app.primary_selected().map(|p| p.as_path()),
             Some(pasta.as_path()),
@@ -3044,19 +3243,19 @@ mod interaction_tests {
         );
 
         // Clique duplo entra na pasta
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
         assert_eq!(app.current, pasta, "clique duplo deveria entrar na pasta");
         assert_eq!(app.entries.len(), 1);
 
         // Botão Voltar (canto superior esquerdo) volta
-        click(&mut app, &ctx, &mut time, Pos2::new(30.0, 30.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(30.0, 68.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
         assert_eq!(app.current, base);
 
         // Clique no arquivo (segunda linha) seleciona
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 240.0), egui::PointerButton::Primary);
         assert_eq!(
             app.primary_selected().map(|p| p.as_path()),
             Some(base.join("arquivo.txt").as_path()),
@@ -3064,21 +3263,21 @@ mod interaction_tests {
         );
 
         // Botão direito no arquivo abre o menu; clicar em Copiar funciona
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Secondary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 240.0), egui::PointerButton::Secondary);
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
-        click(&mut app, &ctx, &mut time, Pos2::new(480.0, 285.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(480.0, 323.0), egui::PointerButton::Primary);
         assert!(app.clipboard.is_some(), "menu de contexto > Copiar deveria funcionar");
 
         // Clique no vazio desseleciona
-        click(&mut app, &ctx, &mut time, Pos2::new(500.0, 620.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(500.0, 658.0), egui::PointerButton::Primary);
         assert!(app.selected.is_empty(), "clique no vazio deveria desselecionar");
 
         // Grade: clique no primeiro cartão seleciona a pasta
         app.view = ViewMode::Grid;
         time += 0.016;
         frame(&mut app, &ctx, time, vec![]);
-        click(&mut app, &ctx, &mut time, Pos2::new(315.0, 190.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(315.0, 228.0), egui::PointerButton::Primary);
         assert_eq!(
             app.primary_selected().map(|p| p.as_path()),
             Some(pasta.as_path()),
@@ -3099,7 +3298,7 @@ mod interaction_tests {
             &ctx,
             time,
             vec![
-                egui::Event::PointerMoved(Pos2::new(500.0, 300.0)),
+                egui::Event::PointerMoved(Pos2::new(500.0, 338.0)),
                 egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Line,
                     delta: Vec2::new(0.0, -5.0),
@@ -3165,7 +3364,7 @@ mod interaction_tests {
         wait_loaded(&mut app, &ctx, &mut time);
 
         // Busca: clica no campo, digita e filtra
-        click(&mut app, &ctx, &mut time, Pos2::new(130.0, 82.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(130.0, 120.0), egui::PointerButton::Primary);
         time += 0.05;
         frame(&mut app, &ctx, time, vec![egui::Event::Text("arquivo".to_owned())]);
         assert_eq!(app.search, "arquivo", "digitar na busca deveria funcionar");
@@ -3173,7 +3372,7 @@ mod interaction_tests {
         app.search.clear();
 
         // Nova pasta: botão abre o diálogo, digitar + Enter cria
-        click(&mut app, &ctx, &mut time, Pos2::new(790.0, 82.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(790.0, 120.0), egui::PointerButton::Primary);
         assert!(matches!(app.dialog, Dialog::NewFolder), "diálogo deveria abrir");
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]); // foco no campo
@@ -3190,10 +3389,10 @@ mod interaction_tests {
 
         // Barra lateral: Pasta pessoal navega, Voltar retorna
         wait_loaded(&mut app, &ctx, &mut time);
-        click(&mut app, &ctx, &mut time, Pos2::new(110.0, 205.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(110.0, 243.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
         assert_eq!(app.current, fs_ops::home_dir(), "clique na lateral deveria navegar");
-        click(&mut app, &ctx, &mut time, Pos2::new(30.0, 30.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(30.0, 68.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
         assert_eq!(app.current, base);
 
@@ -3277,8 +3476,8 @@ mod interaction_tests {
         std::env::set_var("LD_LIBRARY_PATH", "/tmp/libs-do-appimage");
 
         // clique duplo no arquivo (primeira linha)
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
         wait_until(&mut app, &ctx, &mut time, |_| registro.exists(), "abridor chamado");
         std::env::remove_var("LD_LIBRARY_PATH");
         let conteudo = fs::read_to_string(&registro).unwrap();
@@ -3297,10 +3496,10 @@ mod interaction_tests {
         );
 
         // menu de contexto > Abrir (primeiro item)
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Secondary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Secondary);
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
-        click(&mut app, &ctx, &mut time, Pos2::new(480.0, 190.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(480.0, 228.0), egui::PointerButton::Primary);
         wait_until(
             &mut app,
             &ctx,
@@ -3317,8 +3516,8 @@ mod interaction_tests {
         fs::write(base.join("documento.txt"), "x").unwrap();
         let (mut app, ctx, mut time) = make_app(&base);
         app.opener_cmd = Some("/nao/existe-abridor".to_owned());
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
         wait_until(&mut app, &ctx, &mut time, |a| a.error.is_some(), "erro visível");
         assert!(app.error.as_ref().unwrap().contains("Não foi possível abrir"));
         let _ = fs::remove_dir_all(&base);
@@ -3334,23 +3533,23 @@ mod interaction_tests {
         let (mut app, ctx, mut time) = make_app(&base);
 
         // entra na subpasta (primeira linha), Subir volta
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
         assert_eq!(app.current, sub);
-        click(&mut app, &ctx, &mut time, Pos2::new(116.0, 30.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(116.0, 68.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
         assert_eq!(app.current, base, "Subir");
         // Voltar e Avançar
-        click(&mut app, &ctx, &mut time, Pos2::new(28.0, 30.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(28.0, 68.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
         assert_eq!(app.current, sub, "Voltar");
-        click(&mut app, &ctx, &mut time, Pos2::new(72.0, 30.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(72.0, 68.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
         assert_eq!(app.current, base, "Avançar");
         // Atualizar enxerga arquivo novo
         fs::write(base.join("novo.txt"), "x").unwrap();
-        click(&mut app, &ctx, &mut time, Pos2::new(160.0, 30.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(160.0, 68.0), egui::PointerButton::Primary);
         wait_until(
             &mut app,
             &ctx,
@@ -3359,7 +3558,7 @@ mod interaction_tests {
             "Atualizar",
         );
         // Breadcrumb: Raiz
-        click(&mut app, &ctx, &mut time, Pos2::new(218.0, 30.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(218.0, 68.0), egui::PointerButton::Primary);
         wait_until(&mut app, &ctx, &mut time, |a| a.current == Path::new("/"), "breadcrumb Raiz");
         // Ctrl+L digita caminho e Enter navega
         key(&mut app, &ctx, &mut time, egui::Key::L, true);
@@ -3395,43 +3594,43 @@ mod interaction_tests {
         assert_eq!(app.visible_entries().len(), 2, "oculto escondido");
 
         // Grade e Lista
-        click(&mut app, &ctx, &mut time, Pos2::new(370.0, 82.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(370.0, 120.0), egui::PointerButton::Primary);
         assert_eq!(app.view, ViewMode::Grid, "botão Grade");
-        click(&mut app, &ctx, &mut time, Pos2::new(315.0, 82.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(315.0, 120.0), egui::PointerButton::Primary);
         assert_eq!(app.view, ViewMode::List, "botão Lista");
 
         // Ocultos mostra o .oculto
-        click(&mut app, &ctx, &mut time, Pos2::new(665.0, 82.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(665.0, 120.0), egui::PointerButton::Primary);
         assert!(app.show_hidden, "checkbox Ocultos");
         assert_eq!(app.visible_entries().len(), 3);
-        click(&mut app, &ctx, &mut time, Pos2::new(665.0, 82.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(665.0, 120.0), egui::PointerButton::Primary);
         assert!(!app.show_hidden);
 
         // Direção inverte
-        click(&mut app, &ctx, &mut time, Pos2::new(590.0, 82.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(590.0, 120.0), egui::PointerButton::Primary);
         assert!(!app.ascending, "botão Decrescente");
         assert_eq!(app.visible_entries()[0].name(), "b-grande.bin");
-        click(&mut app, &ctx, &mut time, Pos2::new(590.0, 82.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(590.0, 120.0), egui::PointerButton::Primary);
         assert!(app.ascending);
 
         // Combo Ordenar > Tamanho
-        click(&mut app, &ctx, &mut time, Pos2::new(480.0, 82.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(480.0, 120.0), egui::PointerButton::Primary);
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
-        click(&mut app, &ctx, &mut time, Pos2::new(480.0, 145.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(480.0, 183.0), egui::PointerButton::Primary);
         assert_eq!(app.sort_by, SortBy::Size, "ordenar por tamanho");
         assert_eq!(app.visible_entries()[0].name(), "a-pequeno.txt");
 
         // Cabeçalho NOME ordena por nome
-        click(&mut app, &ctx, &mut time, Pos2::new(300.0, 130.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(300.0, 168.0), egui::PointerButton::Primary);
         assert_eq!(app.sort_by, SortBy::Name, "cabeçalho NOME");
 
         // Busca sem resultado e Limpar
-        click(&mut app, &ctx, &mut time, Pos2::new(130.0, 82.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(130.0, 120.0), egui::PointerButton::Primary);
         time += 0.05;
         frame(&mut app, &ctx, time, vec![egui::Event::Text("zzz-nada".to_owned())]);
         assert_eq!(app.visible_entries().len(), 0, "busca sem resultado");
-        click(&mut app, &ctx, &mut time, Pos2::new(305.0, 82.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(305.0, 120.0), egui::PointerButton::Primary);
         assert!(app.search.is_empty(), "botão Limpar busca");
         let _ = fs::remove_dir_all(&base);
     }
@@ -3443,7 +3642,7 @@ mod interaction_tests {
         let (mut app, ctx, mut time) = make_app(&base);
 
         // Novo arquivo pelo botão
-        click(&mut app, &ctx, &mut time, Pos2::new(890.0, 82.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(890.0, 120.0), egui::PointerButton::Primary);
         assert!(matches!(app.dialog, Dialog::NewFile), "diálogo novo arquivo");
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
@@ -3461,7 +3660,7 @@ mod interaction_tests {
             |a| a.entries.iter().any(|e| e.name() == "criado.txt"),
             "lista recarregou com o arquivo criado",
         );
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 240.0), egui::PointerButton::Primary);
         assert_eq!(app.primary_selected().map(|p| p.as_path()), Some(base.join("original.txt").as_path()));
         key(&mut app, &ctx, &mut time, egui::Key::F2, false);
         assert!(matches!(app.dialog, Dialog::Rename(_)), "diálogo renomear");
@@ -3515,29 +3714,29 @@ mod interaction_tests {
         let (mut app, ctx, mut time) = make_app(&base);
 
         // Ctrl+C em copiar.txt (linhas: destino, copiar, mover)
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 240.0), egui::PointerButton::Primary);
         assert_eq!(app.primary_selected().map(|p| p.as_path()), Some(base.join("copiar.txt").as_path()));
         key(&mut app, &ctx, &mut time, egui::Key::C, true);
         assert!(app.clipboard.is_some(), "Ctrl+C");
         // entra em destino e cola com Ctrl+V
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
         key(&mut app, &ctx, &mut time, egui::Key::V, true);
         wait_until(&mut app, &ctx, &mut time, |_| sub.join("copiar.txt").exists(), "colado");
         assert!(base.join("copiar.txt").exists(), "cópia mantém original");
 
         // volta, Ctrl+X em mover.txt, destino, botão Colar
-        click(&mut app, &ctx, &mut time, Pos2::new(28.0, 30.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(28.0, 68.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 240.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 278.0), egui::PointerButton::Primary);
         assert_eq!(app.primary_selected().map(|p| p.as_path()), Some(base.join("mover.txt").as_path()));
         key(&mut app, &ctx, &mut time, egui::Key::X, true);
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
         assert_eq!(app.current, sub, "entrou em destino para colar");
-        click(&mut app, &ctx, &mut time, Pos2::new(975.0, 82.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(975.0, 120.0), egui::PointerButton::Primary);
         wait_until(
             &mut app,
             &ctx,
@@ -3553,7 +3752,7 @@ mod interaction_tests {
         let base = temp_base("lixeira");
         fs::write(base.join("apagar.txt"), "x").unwrap();
         let (mut app, ctx, mut time) = make_app(&base);
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
         key(&mut app, &ctx, &mut time, egui::Key::Delete, false);
         assert!(matches!(app.dialog, Dialog::Delete(_)), "confirmação da lixeira");
         key(&mut app, &ctx, &mut time, egui::Key::Enter, false);
@@ -3579,22 +3778,22 @@ mod interaction_tests {
         app.terminal_cmd = Some(terminal);
 
         // entra na subpasta e favorita
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
         assert_eq!(app.current, sub);
         // botão Favoritar pasta atual (lateral: 1 lugar, sem favoritos ainda)
-        click(&mut app, &ctx, &mut time, Pos2::new(110.0, 345.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(110.0, 383.0), egui::PointerButton::Primary);
         assert!(app.favorites.contains(&sub), "favoritou: {:?}", app.favorites);
         // volta pra base pelo Subir e clica no favorito
-        click(&mut app, &ctx, &mut time, Pos2::new(116.0, 30.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(116.0, 68.0), egui::PointerButton::Primary);
         wait_loaded(&mut app, &ctx, &mut time);
         assert_eq!(app.current, base);
-        click(&mut app, &ctx, &mut time, Pos2::new(110.0, 310.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(110.0, 348.0), egui::PointerButton::Primary);
         wait_until(&mut app, &ctx, &mut time, |a| a.current == sub, "favorito navegou");
 
         // Terminal aqui abre na pasta atual
-        click(&mut app, &ctx, &mut time, Pos2::new(1060.0, 82.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(1060.0, 120.0), egui::PointerButton::Primary);
         wait_until(&mut app, &ctx, &mut time, |_| registro.exists(), "terminal aberto");
         assert_eq!(fs::read_to_string(&registro).unwrap().trim(), sub.display().to_string());
         let _ = fs::remove_dir_all(&base);
@@ -3631,7 +3830,7 @@ mod interaction_tests {
         let (mut app, ctx, mut time) = make_app(&vazia);
         assert!(app.entries.is_empty());
         // botão Nova pasta do estado vazio
-        click(&mut app, &ctx, &mut time, Pos2::new(600.0, 310.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(600.0, 348.0), egui::PointerButton::Primary);
         assert!(matches!(app.dialog, Dialog::NewFolder), "nova pasta do estado vazio");
         key(&mut app, &ctx, &mut time, egui::Key::Escape, false);
         time += 0.05;
@@ -3645,7 +3844,7 @@ mod interaction_tests {
         let base = temp_base("prefs");
         fs::write(base.join("x.txt"), "x").unwrap();
         let (mut app, ctx, mut time) = make_app(&base);
-        click(&mut app, &ctx, &mut time, Pos2::new(370.0, 82.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(370.0, 120.0), egui::PointerButton::Primary);
         assert_eq!(app.view, ViewMode::Grid);
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
@@ -3666,7 +3865,7 @@ mod interaction_tests {
         let abridor = script(&base, "zzz-abridor.sh", &format!("echo \"$1\" >> {}", registro.display()));
         let (mut app, ctx, mut time) = make_app(&base);
         app.opener_cmd = Some(abridor);
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 164.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
         assert_eq!(app.primary_selected().map(|p| p.as_path()), Some(base.join("nota.txt").as_path()));
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
@@ -3679,20 +3878,20 @@ mod interaction_tests {
             "prévia do arquivo de texto"
         );
         // botão Copiar do painel
-        click(&mut app, &ctx, &mut time, Pos2::new(965.0, 600.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(965.0, 638.0), egui::PointerButton::Primary);
         assert!(app.clipboard.is_some(), "botão Copiar dos detalhes");
         // botão Copiar caminho
-        click(&mut app, &ctx, &mut time, Pos2::new(980.0, 640.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(980.0, 678.0), egui::PointerButton::Primary);
         assert_eq!(app.status, "Caminho copiado.", "botão Copiar caminho");
         // botão Abrir
-        click(&mut app, &ctx, &mut time, Pos2::new(1040.0, 570.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(1040.0, 608.0), egui::PointerButton::Primary);
         wait_until(&mut app, &ctx, &mut time, |_| registro.exists(), "botão Abrir abriu");
         // botão Renomear abre diálogo, Escape fecha
-        click(&mut app, &ctx, &mut time, Pos2::new(1120.0, 600.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(1120.0, 638.0), egui::PointerButton::Primary);
         assert!(matches!(app.dialog, Dialog::Rename(_)), "botão Renomear");
         key(&mut app, &ctx, &mut time, egui::Key::Escape, false);
         // botão Lixeira abre confirmação, Escape fecha sem apagar
-        click(&mut app, &ctx, &mut time, Pos2::new(1075.0, 640.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(1075.0, 678.0), egui::PointerButton::Primary);
         assert!(matches!(app.dialog, Dialog::Delete(_)), "botão Lixeira");
         key(&mut app, &ctx, &mut time, egui::Key::Escape, false);
         assert!(base.join("nota.txt").exists(), "Escape não apagou");
@@ -3709,20 +3908,20 @@ mod interaction_tests {
         app.favorites = vec![sub.clone()];
 
         // botão direito no vazio > Nova pasta
-        click(&mut app, &ctx, &mut time, Pos2::new(500.0, 500.0), egui::PointerButton::Secondary);
+        click(&mut app, &ctx, &mut time, Pos2::new(500.0, 538.0), egui::PointerButton::Secondary);
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
-        click(&mut app, &ctx, &mut time, Pos2::new(560.0, 525.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(560.0, 563.0), egui::PointerButton::Primary);
         assert!(matches!(app.dialog, Dialog::NewFolder), "menu de fundo > Nova pasta");
         key(&mut app, &ctx, &mut time, egui::Key::Escape, false);
 
         // copiar arquivo, menu de fundo > Colar aqui (mesma pasta = cópia)
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 240.0), egui::PointerButton::Primary);
         key(&mut app, &ctx, &mut time, egui::Key::C, true);
-        click(&mut app, &ctx, &mut time, Pos2::new(500.0, 500.0), egui::PointerButton::Secondary);
+        click(&mut app, &ctx, &mut time, Pos2::new(500.0, 538.0), egui::PointerButton::Secondary);
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
-        click(&mut app, &ctx, &mut time, Pos2::new(560.0, 575.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(560.0, 613.0), egui::PointerButton::Primary);
         wait_until(
             &mut app,
             &ctx,
@@ -3739,10 +3938,10 @@ mod interaction_tests {
         );
 
         // botão direito no favorito > Remover dos favoritos
-        click(&mut app, &ctx, &mut time, Pos2::new(110.0, 310.0), egui::PointerButton::Secondary);
+        click(&mut app, &ctx, &mut time, Pos2::new(110.0, 348.0), egui::PointerButton::Secondary);
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
-        click(&mut app, &ctx, &mut time, Pos2::new(190.0, 335.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(190.0, 373.0), egui::PointerButton::Primary);
         assert!(app.favorites.is_empty(), "removeu favorito: {:?}", app.favorites);
         let _ = fs::remove_dir_all(&base);
     }
@@ -3775,13 +3974,13 @@ mod interaction_tests {
         app.applications_dirs = Some(vec![apps_dir]);
 
         // botão direito > Abrir com... > Editor de Teste
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Secondary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 240.0), egui::PointerButton::Secondary);
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
-        click(&mut app, &ctx, &mut time, Pos2::new(480.0, 240.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(480.0, 278.0), egui::PointerButton::Primary);
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
-        click(&mut app, &ctx, &mut time, Pos2::new(700.0, 240.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(700.0, 278.0), egui::PointerButton::Primary);
         wait_until(
             &mut app,
             &ctx,
@@ -3795,14 +3994,14 @@ mod interaction_tests {
         );
 
         // Outro programa... digitando o comando
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Secondary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 240.0), egui::PointerButton::Secondary);
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
-        click(&mut app, &ctx, &mut time, Pos2::new(480.0, 240.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(480.0, 278.0), egui::PointerButton::Primary);
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
         // itens do submenu: Editor de Teste, separador, Outro programa...
-        click(&mut app, &ctx, &mut time, Pos2::new(700.0, 275.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(700.0, 313.0), egui::PointerButton::Primary);
         assert!(
             matches!(app.dialog, Dialog::OpenWith(_)),
             "diálogo outro programa"
@@ -3934,6 +4133,8 @@ mod interaction_tests {
         crate::setup_style(&ctx);
         let mut app = Explora::new(Some(base.clone()));
         app.view = ViewMode::List;
+        app.sort_by = SortBy::Name;
+        app.ascending = true;
         app.trash_root = Some(base.join("lixeira-teste"));
         let mut time = 0.0;
         wait_loaded(&mut app, &ctx, &mut time);
@@ -3942,22 +4143,22 @@ mod interaction_tests {
         let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
         let shift = egui::Modifiers { shift: true, ..Default::default() };
 
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 240.0), egui::PointerButton::Primary);
         assert_eq!(app.selected.len(), 1, "clique simples");
-        click_mod(&mut app, &ctx, &mut time, Pos2::new(420.0, 278.0), shift);
+        click_mod(&mut app, &ctx, &mut time, Pos2::new(420.0, 316.0), shift);
         assert_eq!(app.selected.len(), 3, "shift seleciona o intervalo");
-        click_mod(&mut app, &ctx, &mut time, Pos2::new(420.0, 240.0), ctrl);
+        click_mod(&mut app, &ctx, &mut time, Pos2::new(420.0, 278.0), ctrl);
         assert_eq!(app.selected.len(), 2, "ctrl alterna");
         key(&mut app, &ctx, &mut time, egui::Key::A, true);
         assert_eq!(app.selected.len(), 4, "ctrl+a seleciona tudo");
 
         // Caixa de selecao no fundo: de (500,320) ate (300,190) pega a+b+c
-        drag(&mut app, &ctx, &mut time, Pos2::new(500.0, 320.0), Pos2::new(300.0, 210.0));
+        drag(&mut app, &ctx, &mut time, Pos2::new(500.0, 358.0), Pos2::new(300.0, 248.0));
         assert_eq!(app.selected.len(), 3, "caixa de selecao: {:?}", app.selected);
 
         // Arrastar a.txt para a pasta destino move o arquivo
-        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
-        drag(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), Pos2::new(420.0, 164.0));
+        click(&mut app, &ctx, &mut time, Pos2::new(420.0, 240.0), egui::PointerButton::Primary);
+        drag(&mut app, &ctx, &mut time, Pos2::new(420.0, 240.0), Pos2::new(420.0, 202.0));
         wait_until(&mut app, &ctx, &mut time, |a| !a.loading, "recarregar apos arrastar");
         assert!(base.join("destino/a.txt").exists(), "arrastar moveu para destino");
         assert!(!base.join("a.txt").exists(), "origem sumiu apos mover");
@@ -4010,6 +4211,51 @@ mod interaction_tests {
             .unwrap_or_else(|| fs_ops::home_dir().join(".cache"))
             .join("explora/thumbs");
         assert!(cache_dir.is_dir(), "cache de miniaturas existe");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn abas_navegacao_e_arrastar() {
+        let base = std::env::temp_dir().join(format!(
+            "explora-abas-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(base.join("outra")).unwrap();
+        fs::write(base.join("a.txt"), "a").unwrap();
+        let ctx = egui::Context::default();
+        crate::setup_style(&ctx);
+        let mut app = Explora::new(Some(base.clone()));
+        app.view = ViewMode::List;
+        app.sort_by = SortBy::Name;
+        app.ascending = true;
+        let mut time = 0.0;
+        wait_loaded(&mut app, &ctx, &mut time);
+        frame(&mut app, &ctx, time, vec![]);
+        assert_eq!(app.tabs.len(), 1, "comeca com uma aba");
+        key(&mut app, &ctx, &mut time, egui::Key::T, true);
+        wait_loaded(&mut app, &ctx, &mut time);
+        assert_eq!(app.tabs.len(), 2, "ctrl+t abre aba");
+        assert_eq!(app.active_tab, 1);
+        app.navigate(base.join("outra"));
+        wait_loaded(&mut app, &ctx, &mut time);
+        assert!(app.current.ends_with("outra"));
+        key(&mut app, &ctx, &mut time, egui::Key::Tab, true);
+        wait_loaded(&mut app, &ctx, &mut time);
+        assert_eq!(app.active_tab, 0, "ctrl+tab alterna");
+        assert_eq!(app.current, base, "primeira aba intacta");
+        frame(&mut app, &ctx, time, vec![]);
+        drag(&mut app, &ctx, &mut time, Pos2::new(420.0, 254.0), Pos2::new(241.0, 19.0));
+        wait_until(&mut app, &ctx, &mut time, |a| !a.loading, "recarregar apos arrastar p/ aba");
+        assert!(base.join("outra/a.txt").exists(), "arrastar para aba moveu");
+        assert!(!base.join("a.txt").exists());
+        key(&mut app, &ctx, &mut time, egui::Key::W, true);
+        wait_loaded(&mut app, &ctx, &mut time);
+        assert_eq!(app.tabs.len(), 1, "ctrl+w fecha");
+        assert!(app.current.ends_with("outra"), "ficou na aba restante");
         let _ = fs::remove_dir_all(&base);
     }
 
