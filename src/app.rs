@@ -2519,11 +2519,7 @@ impl Explora {
             } else {
                 icon::draw_in(&painter, icon_rect, entry);
             }
-            let text_color = if is_selected {
-                Color32::WHITE
-            } else {
-                c_text()
-            };
+            let text_color = c_text();
             let name_clip = Rect::from_min_max(
                 Pos2::new(rect.left() + 48.0, rect.top()),
                 Pos2::new(rect.right() - 260.0, rect.bottom()),
@@ -2634,11 +2630,7 @@ impl Explora {
                 let galley = painter.layout(
                     display_name,
                     name_font,
-                    if is_selected {
-                        Color32::WHITE
-                    } else {
-                        c_text()
-                    },
+                    c_text(),
                     108.0,
                 );
                 let name_height = galley.size().y.min(34.0);
@@ -3746,7 +3738,7 @@ fn place_row(ui: &mut egui::Ui, label: &str, path: &Path, is_current: bool) -> e
         egui::Align2::LEFT_CENTER,
         label,
         FontId::proportional(14.0),
-        if is_current { Color32::WHITE } else { c_text() },
+        c_text(),
     );
     response
 }
