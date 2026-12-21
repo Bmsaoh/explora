@@ -8,8 +8,8 @@ use std::time::SystemTime;
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub path: PathBuf,
-    pub name: String,
     /// Nome em minúsculas, pré-computado para busca e ordenação sem alocar.
+    /// O nome em si sai do caminho (name()), sem duplicar alocação.
     pub name_lower: String,
     pub is_dir: bool,
     pub is_symlink: bool,
@@ -21,11 +21,14 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub fn folder(path: PathBuf, name: String) -> Entry {
+    pub fn folder(path: PathBuf) -> Entry {
+        let name_lower = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
         Entry {
-            name_lower: name.to_lowercase(),
+            name_lower,
             path,
-            name,
             is_dir: true,
             is_symlink: false,
             size: 0,
@@ -33,10 +36,22 @@ impl Entry {
         }
     }
 
+    pub fn name(&self) -> std::borrow::Cow<'_, str> {
+        match self.path.file_name() {
+            Some(n) => n.to_string_lossy(),
+            None => std::borrow::Cow::Borrowed("/"),
+        }
+    }
+
     /// Extensao sem ponto, direto do nome (sem alocar).
     pub fn extension(&self) -> &str {
-        match self.name.rfind('.') {
-            Some(i) if i > 0 => &self.name[i + 1..],
+        let name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        match name.rfind('.') {
+            Some(i) if i > 0 => &name[i + 1..],
             _ => "",
         }
     }
@@ -125,7 +140,6 @@ fn entry_from(item: &fs::DirEntry) -> Entry {
     Entry {
         name_lower: name.to_lowercase(),
         path,
-        name,
         is_dir,
         is_symlink,
         size,

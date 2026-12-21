@@ -184,7 +184,7 @@ fn setup_style(ctx: &egui::Context) {
     let _ = ctx.run(
         egui::RawInput {
             viewports,
-            max_texture_side: Some(2048),
+            max_texture_side: Some(1024),
             ..Default::default()
         },
         |_| {},

@@ -490,7 +490,7 @@ impl Explora {
         let mut visible: Vec<Rc<Entry>> = self
             .entries
             .iter()
-            .filter(|e| self.show_hidden || !e.name.starts_with('.'))
+            .filter(|e| self.show_hidden || !e.name().starts_with('.'))
             .filter(|e| needle.is_empty() || e.name_lower.contains(&needle))
             .cloned()
             .collect();
@@ -609,7 +609,7 @@ impl Explora {
             ],
         };
         let path = entry.path.clone();
-        let name = entry.name.clone();
+        let name = entry.name().into_owned();
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         self.open_rx = Some(rx);
         self.status = format!("Abrindo {name}...");
@@ -1131,7 +1131,7 @@ impl Explora {
     fn sidebar(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
         // Marca do app
         ui.horizontal(|ui| {
-            let logo = Entry::folder(self.current.clone(), String::new());
+            let logo = Entry::folder(self.current.clone());
             icon::draw(ui, &logo, 32.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -1598,7 +1598,7 @@ impl Explora {
             painter.with_clip_rect(name_clip).text(
                 Pos2::new(rect.left() + 48.0, rect.center().y),
                 Align2::LEFT_CENTER,
-                &entry.name,
+                &*entry.name(),
                 FontId::proportional(14.5),
                 text_color,
             );
@@ -1676,13 +1676,13 @@ impl Explora {
 
                 let name_font = FontId::proportional(13.0);
                 // Nomes muito longos: corta o meio para caber em duas linhas.
-                let display_name = if entry.name.chars().count() > 20 {
-                    let chars: Vec<char> = entry.name.chars().collect();
+                let display_name = if entry.name().chars().count() > 20 {
+                    let chars: Vec<char> = entry.name().chars().collect();
                     let head: String = chars[..9].iter().collect();
                     let tail: String = chars[chars.len() - 8..].iter().collect();
                     format!("{head}…{tail}")
                 } else {
-                    entry.name.clone()
+                    entry.name().into_owned()
                 };
                 let galley = painter.layout(
                     display_name,
@@ -1753,7 +1753,7 @@ impl Explora {
         });
         ui.add_space(4.0);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new(&entry.name).strong().size(16.0));
+            ui.label(RichText::new(entry.name()).strong().size(16.0));
             ui.weak(entry.type_label());
         });
         ui.add_space(8.0);
@@ -2137,7 +2137,7 @@ impl Explora {
                     } else if !self.search.trim().is_empty() {
                         format!("Nada encontrado para \"{}\" nesta pasta.", self.search.trim())
                     } else if !self.show_hidden
-                        && self.entries.iter().any(|e| e.name.starts_with('.'))
+                        && self.entries.iter().any(|e| e.name().starts_with('.'))
                     {
                         "Só há itens ocultos aqui. Ative \"Ocultos\" para vê-los.".to_owned()
                     } else {
@@ -2146,7 +2146,7 @@ impl Explora {
                     ui.vertical_centered(|ui| {
                         ui.add_space(70.0);
                         let (rect, _) = ui.allocate_exact_size(Vec2::splat(72.0), Sense::hover());
-                        let ghost = Entry::folder(self.current.clone(), String::new());
+                        let ghost = Entry::folder(self.current.clone());
                         icon::draw_in(ui.painter(), rect, &ghost);
                         ui.add_space(8.0);
                         ui.label(RichText::new(message).size(15.0));
@@ -2496,7 +2496,7 @@ fn place_row(ui: &mut egui::Ui, label: &str, path: &Path, is_current: bool) -> e
     } else if response.hovered() {
         painter.rect_filled(rect, 9.0, HOVER);
     }
-    let entry = Entry::folder(path.to_path_buf(), label.to_owned());
+    let entry = Entry::folder(path.to_path_buf());
     let icon_rect = Rect::from_min_size(
         Pos2::new(rect.left() + 10.0, rect.center().y - 11.0),
         Vec2::splat(22.0),
@@ -2904,7 +2904,7 @@ mod interaction_tests {
             &mut app,
             &ctx,
             &mut time,
-            |a| a.entries.iter().any(|e| e.name == "novo.txt"),
+            |a| a.entries.iter().any(|e| e.name() == "novo.txt"),
             "Atualizar",
         );
         // Breadcrumb: Raiz
@@ -2959,7 +2959,7 @@ mod interaction_tests {
         // Direção inverte
         click(&mut app, &ctx, &mut time, Pos2::new(590.0, 82.0), egui::PointerButton::Primary);
         assert!(!app.ascending, "botão Decrescente");
-        assert_eq!(app.visible_entries()[0].name, "b-grande.bin");
+        assert_eq!(app.visible_entries()[0].name(), "b-grande.bin");
         click(&mut app, &ctx, &mut time, Pos2::new(590.0, 82.0), egui::PointerButton::Primary);
         assert!(app.ascending);
 
@@ -2969,7 +2969,7 @@ mod interaction_tests {
         frame(&mut app, &ctx, time, vec![]);
         click(&mut app, &ctx, &mut time, Pos2::new(480.0, 145.0), egui::PointerButton::Primary);
         assert_eq!(app.sort_by, SortBy::Size, "ordenar por tamanho");
-        assert_eq!(app.visible_entries()[0].name, "a-pequeno.txt");
+        assert_eq!(app.visible_entries()[0].name(), "a-pequeno.txt");
 
         // Cabeçalho NOME ordena por nome
         click(&mut app, &ctx, &mut time, Pos2::new(300.0, 130.0), egui::PointerButton::Primary);
@@ -3007,7 +3007,7 @@ mod interaction_tests {
             &mut app,
             &ctx,
             &mut time,
-            |a| a.entries.iter().any(|e| e.name == "criado.txt"),
+            |a| a.entries.iter().any(|e| e.name() == "criado.txt"),
             "lista recarregou com o arquivo criado",
         );
         click(&mut app, &ctx, &mut time, Pos2::new(420.0, 202.0), egui::PointerButton::Primary);
