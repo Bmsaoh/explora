@@ -257,6 +257,7 @@ pub struct Explora {
     open_with_search: String,
     open_with_cmd: String,
     all_apps_cache: Option<Vec<fs_ops::DesktopApp>>,
+    app_icons: std::collections::HashMap<String, Option<egui::TextureHandle>>,
     theme_applied: bool,
     // Carregamento assíncrono da pasta (interface nunca trava esperando o disco)
     loading: bool,
@@ -365,6 +366,7 @@ impl Explora {
             open_with_search: String::new(),
             open_with_cmd: String::new(),
             all_apps_cache: None,
+            app_icons: std::collections::HashMap::new(),
             loading: false,
             load_generation: 0,
             load_rx: None,
@@ -2897,6 +2899,89 @@ impl Explora {
     }
 
 
+
+    fn app_icon_texture(
+        &mut self,
+        ctx: &egui::Context,
+        app: &fs_ops::DesktopApp,
+    ) -> Option<egui::TextureId> {
+        if !self.app_icons.contains_key(&app.icon) {
+            let texture = fs_ops::find_app_icon(&app.icon).and_then(|path| {
+                let img = image::open(&path).ok()?.to_rgba8();
+                let (w, h) = img.dimensions();
+                if w == 0 || h == 0 || w > 512 || h > 512 {
+                    return None;
+                }
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [w as usize, h as usize],
+                    img.as_raw(),
+                );
+                Some(ctx.load_texture(
+                    format!("app-icon-{}", app.icon),
+                    color,
+                    egui::TextureOptions::LINEAR,
+                ))
+            });
+            self.app_icons.insert(app.icon.clone(), texture);
+        }
+        self.app_icons
+            .get(&app.icon)
+            .and_then(|t| t.as_ref().map(|t| t.id()))
+    }
+
+    fn app_row(&mut self, ui: &mut egui::Ui, app: &fs_ops::DesktopApp) -> bool {
+        let texture = self.app_icon_texture(ui.ctx(), app);
+        let (rect, response) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
+        let painter = ui.painter();
+        if response.hovered() {
+            painter.rect_filled(rect, 8.0, c_hover());
+        }
+        let icon_rect = Rect::from_min_size(
+            Pos2::new(rect.left() + 8.0, rect.center().y - 12.0),
+            Vec2::splat(24.0),
+        );
+        if let Some(tex) = texture {
+            painter.image(
+                tex,
+                icon_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            // Reserva: quadrado colorido com a inicial do programa.
+            let hash = app
+                .name
+                .bytes()
+                .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
+            let hue = (hash % 360) as f32 / 360.0;
+            let color = egui::ecolor::Hsva::new(hue, 0.55, 0.75, 1.0);
+            painter.rect_filled(icon_rect, 6.0, Color32::from(color));
+            let initial = app
+                .name
+                .chars()
+                .next()
+                .unwrap_or('?')
+                .to_uppercase()
+                .to_string();
+            painter.text(
+                icon_rect.center(),
+                Align2::CENTER_CENTER,
+                initial,
+                FontId::proportional(14.0),
+                Color32::WHITE,
+            );
+        }
+        painter.text(
+            Pos2::new(rect.left() + 42.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            truncate(&app.name, 44),
+            FontId::proportional(14.0),
+            c_text(),
+        );
+        response.clicked()
+    }
+
     fn open_with_dialog(&mut self, ctx: &egui::Context, path: &Path) {
         if self.all_apps_cache.is_none() {
             let dirs = self
@@ -2968,7 +3053,7 @@ impl Explora {
                                     .color(c_faint()),
                             );
                             for app in &rec {
-                                if app_row(ui, app) {
+                                if self.app_row(ui, app) {
                                     chosen = Some((*app).clone());
                                 }
                             }
@@ -2985,7 +3070,7 @@ impl Explora {
                             if rec.iter().any(|r| r.name == app.name) {
                                 continue;
                             }
-                            if app_row(ui, app) {
+                            if self.app_row(ui, app) {
                                 chosen = Some(app.clone());
                             }
                             shown += 1;
@@ -3725,29 +3810,6 @@ fn compute_places() -> Vec<(String, PathBuf)> {
 fn set_permissions(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
-}
-
-fn app_row(ui: &mut egui::Ui, app: &fs_ops::DesktopApp) -> bool {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
-    let painter = ui.painter();
-    if response.hovered() {
-        painter.rect_filled(rect, 8.0, c_hover());
-    }
-    let icon_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + 8.0, rect.center().y - 11.0),
-        Vec2::splat(22.0),
-    );
-    let ghost = Entry::folder(PathBuf::new());
-    icon::draw_in(painter, icon_rect, &ghost);
-    painter.text(
-        Pos2::new(rect.left() + 40.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        truncate(&app.name, 44),
-        FontId::proportional(14.0),
-        c_text(),
-    );
-    response.clicked()
 }
 
 fn truncate(text: &str, max: usize) -> String {

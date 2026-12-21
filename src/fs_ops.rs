@@ -649,13 +649,14 @@ pub struct DesktopApp {
     pub name: String,
     pub exec: String,
     pub id: String,
+    pub icon: String,
 }
 
 /// Lê um arquivo .desktop e devolve o app se ele abre o tipo MIME dado.
 pub fn parse_desktop(content: &str, mime: &str) -> Option<DesktopApp> {
     let mut in_entry = false;
-    let (mut name, mut exec, mut mimes, mut no_display, mut is_app) =
-        (None, None, String::new(), false, false);
+    let (mut name, mut exec, mut mimes, mut no_display, mut is_app, mut icon) =
+        (None, None, String::new(), false, false, String::new());
     for line in content.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -670,6 +671,7 @@ pub fn parse_desktop(content: &str, mime: &str) -> Option<DesktopApp> {
                 "Name" if name.is_none() => name = Some(value.trim().to_owned()),
                 "Exec" => exec = Some(value.trim().to_owned()),
                 "MimeType" => mimes = value.trim().to_owned(),
+                "Icon" => icon = value.trim().to_owned(),
                 "NoDisplay" => no_display = value.trim() == "true",
                 "Type" => is_app = value.trim() == "Application",
                 _ => {}
@@ -690,6 +692,7 @@ pub fn parse_desktop(content: &str, mime: &str) -> Option<DesktopApp> {
         name: name?,
         exec: exec?,
         id: String::new(),
+        icon,
     })
 }
 
@@ -781,7 +784,8 @@ pub fn all_apps(dirs: &[PathBuf]) -> Vec<DesktopApp> {
 
 fn parse_desktop_any(content: &str) -> Option<DesktopApp> {
     let mut in_entry = false;
-    let (mut name, mut exec, mut no_display, mut is_app) = (None, None, false, false);
+    let (mut name, mut exec, mut no_display, mut is_app, mut icon) =
+        (None, None, false, false, String::new());
     for line in content.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -795,6 +799,7 @@ fn parse_desktop_any(content: &str) -> Option<DesktopApp> {
             match key.trim() {
                 "Name" if name.is_none() => name = Some(value.trim().to_owned()),
                 "Exec" => exec = Some(value.trim().to_owned()),
+                "Icon" => icon = value.trim().to_owned(),
                 "NoDisplay" => no_display = value.trim() == "true",
                 "Type" => is_app = value.trim() == "Application",
                 _ => {}
@@ -808,11 +813,71 @@ fn parse_desktop_any(content: &str) -> Option<DesktopApp> {
         name: name?,
         exec: exec?,
         id: String::new(),
+        icon,
     })
 }
 
 /// Quebra a linha Exec de um .desktop em programa + argumentos,
 /// trocando %f/%F/%u/%U pelo caminho do arquivo.
+/// Resolve o Icon= de um .desktop para um PNG do tema de icones.
+pub fn find_app_icon(icon: &str) -> Option<PathBuf> {
+    if icon.is_empty() {
+        return None;
+    }
+    let direct = Path::new(icon);
+    if direct.is_absolute() {
+        return if direct.exists() && icon.ends_with(".png") {
+            Some(direct.to_path_buf())
+        } else {
+            None
+        };
+    }
+    let mut bases = vec![
+        home_dir().join(".local/share/icons"),
+        home_dir().join(".icons"),
+        PathBuf::from("/usr/share/icons"),
+        PathBuf::from("/usr/local/share/icons"),
+        PathBuf::from("/var/lib/flatpak/exports/share/icons"),
+        home_dir().join(".local/share/flatpak/exports/share/icons"),
+    ];
+    if let Some(data_dirs) = std::env::var_os("XDG_DATA_DIRS") {
+        for dir in std::env::split_paths(&data_dirs) {
+            bases.push(dir.join("icons"));
+        }
+    }
+    for base in &bases {
+        for size in ["64x64", "48x48", "128x128", "32x32", "256x256", "96x96"] {
+            for theme in ["hicolor", "breeze", "Adwaita", "Papirus", "Yaru"] {
+                let candidate = base
+                    .join(theme)
+                    .join(size)
+                    .join("apps")
+                    .join(format!("{icon}.png"));
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+        // temas com estrutura apps/<tamanho>
+        for size in ["64", "48", "128", "32"] {
+            let candidate = base
+                .join("hicolor")
+                .join(size)
+                .join(format!("{icon}.png"));
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    for dir in ["/usr/share/pixmaps", "/usr/local/share/pixmaps"] {
+        let candidate = Path::new(dir).join(format!("{icon}.png"));
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 pub fn file_uri(path: &Path) -> String {
     let mut uri = String::from("file://");
     for byte in path.as_os_str().as_encoded_bytes() {
