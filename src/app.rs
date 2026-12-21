@@ -4795,7 +4795,7 @@ mod interaction_tests {
     fn icone_svg_renderiza() {
         let dir = temp_base("svg");
         let svg = dir.join("app.svg");
-        fs::write(&svg, r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="4" y="4" width="56" height="56" rx="12" fill="#e11d48"/></svg>"#).unwrap();
+        fs::write(&svg, r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="4" y="4" width="56" height="56" rx="12" fill="#e11d48"/></svg>"##).unwrap();
         let ctx = egui::Context::default();
         assert!(Explora::render_svg_icon(&ctx, "app", &svg).is_some());
         let _ = fs::remove_dir_all(&dir);
