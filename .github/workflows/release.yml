@@ -1,0 +1,79 @@
+name: Release
+
+# Publica pacotes separados por distro e arquitetura ao criar uma tag v*:
+# AppImage, .deb, .rpm, pacote Arch e tar.gz, para x86_64 e ARM64.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Pacotes ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencias do sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libx11-dev libwayland-dev librsvg2-bin \
+            pkg-config libfuse2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Instalar nfpm
+        run: |
+          NFPM_VERSION=2.41.3
+          case "$(uname -m)" in
+            x86_64)  NFPM_ARCH=x86_64 ;;
+            aarch64) NFPM_ARCH=arm64 ;;
+          esac
+          curl -sL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_${NFPM_ARCH}.tar.gz" \
+            | tar -xz -C /tmp nfpm
+          sudo install -m755 /tmp/nfpm /usr/local/bin/nfpm
+      - name: Testes
+        run: cargo test
+      - name: Gerar pacotes
+        run: ./scripts/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: explora-${{ matrix.arch }}
+          path: dist/*
+
+  publish:
+    name: Publicar release
+    needs: package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Criar release no GitHub
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          body: |
+            ## Qual arquivo baixar?
+
+            | Sua distro | Arquivo |
+            |---|---|
+            | Qualquer uma (portatil) | `Explora-x86_64.AppImage` ou `Explora-aarch64.AppImage` |
+            | Debian, Ubuntu, Mint, Pop!_OS | `explora_*_amd64.deb` ou `explora_*_arm64.deb` |
+            | Fedora, openSUSE, RHEL | `explora-*.x86_64.rpm` ou `explora-*.aarch64.rpm` |
+            | Arch, Manjaro, EndeavourOS | `explora-*-x86_64.pkg.tar.zst` ou `explora-*-aarch64.pkg.tar.zst` |
+            | Manual / outras | `explora-*-x86_64.tar.gz` ou `explora-*-aarch64.tar.gz` |
+
+            **x86_64** = PC/notebook comum (Intel/AMD). **aarch64/ARM64** = Raspberry Pi 4/5, notebooks ARM e placas ARM em geral.
