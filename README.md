@@ -105,6 +105,12 @@ explora
   instalados que abrem aquele tipo de arquivo), Outro programa...,
   copiar, recortar, colar, duplicar, renomear, copiar caminho,
   favoritar, terminal aqui
+- **Painel duplo** (`F3`): duas pastas lado a lado, arraste arquivos entre os painéis
+- **Busca em subpastas** e seção **Recentes** na barra lateral
+- **Compactar/descompactar** `.zip` e `.tar.gz` pelo menu de contexto
+- **Desfazer geral** (`Ctrl+Z`): lixeira, renomear e mover
+- **Propriedades editáveis**: permissões clicáveis e programa padrão por tipo no painel de detalhes
+- **Tema claro/escuro** persistente
 - **Abas**: várias pastas abertas ao mesmo tempo (`Ctrl+T` nova, `Ctrl+W` fecha, `Ctrl+Tab` alterna); arraste arquivos para outra aba para mover
 - **Miniaturas de imagens** (PNG, JPEG, GIF, WebP, BMP) na grade, na lista e no painel de detalhes, com cache em disco e teto de memória
 - **Seleção múltipla**: `Ctrl+clique`, `Shift+clique`, caixa de seleção
@@ -139,6 +145,7 @@ explora
 | `Ctrl+W` | Fechar aba |
 | `Ctrl+Tab` | Próxima aba |
 | `Ctrl+Alt+T` | Terminal aqui |
+| `F3` | Painel duplo |
 | `F2` | Renomear |
 | `Delete` | Mover para a lixeira |
 | `F5` | Atualizar |

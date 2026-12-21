@@ -646,6 +646,7 @@ pub fn mime_for_extension(ext: &str) -> Option<&'static str> {
 pub struct DesktopApp {
     pub name: String,
     pub exec: String,
+    pub id: String,
 }
 
 /// Lê um arquivo .desktop e devolve o app se ele abre o tipo MIME dado.
@@ -686,6 +687,7 @@ pub fn parse_desktop(content: &str, mime: &str) -> Option<DesktopApp> {
     Some(DesktopApp {
         name: name?,
         exec: exec?,
+        id: String::new(),
     })
 }
 
@@ -727,7 +729,11 @@ pub fn apps_for_file(path: &Path, dirs: &[PathBuf]) -> Vec<DesktopApp> {
             let Ok(content) = fs::read_to_string(&p) else {
                 continue;
             };
-            if let Some(app) = parse_desktop(&content, mime) {
+            if let Some(mut app) = parse_desktop(&content, mime) {
+                app.id = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 if !apps.iter().any(|a| a.name == app.name) {
                     apps.push(app);
                 }
@@ -775,4 +781,39 @@ pub fn split_exec(exec: &str, path: &Path) -> Vec<String> {
         parts.push(path_str);
     }
     parts
+}
+
+
+/// Busca recursiva por nome (sem seguir links), com teto de resultados.
+pub fn search_recursive(
+    root: &Path,
+    needle: &str,
+    show_hidden: bool,
+    cap: usize,
+) -> Vec<Entry> {
+    let mut results = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in read.flatten() {
+            if results.len() >= cap {
+                return results;
+            }
+            let path = item.path();
+            let name = item.file_name().to_string_lossy().into_owned();
+            if !show_hidden && name.starts_with('.') {
+                continue;
+            }
+            let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if name.to_lowercase().contains(needle) {
+                results.push(entry_from(&item));
+            }
+            if is_dir {
+                stack.push(path);
+            }
+        }
+    }
+    results
 }

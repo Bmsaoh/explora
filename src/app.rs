@@ -21,19 +21,75 @@ use crate::fs_ops::{self, Entry};
 use crate::icon;
 use crate::thumbs::{self, Thumbs};
 
-// Paleta da interface (camadas do fundo ao destaque)
-const BG: Color32 = Color32::from_rgb(16, 19, 25);
-const PANEL: Color32 = Color32::from_rgb(21, 25, 34);
-const SURFACE: Color32 = Color32::from_rgb(28, 33, 44);
-const CARD: Color32 = Color32::from_rgb(24, 29, 39);
-const HOVER: Color32 = Color32::from_rgb(36, 43, 57);
-const BORDER: Color32 = Color32::from_rgb(42, 49, 63);
-const TEXT: Color32 = Color32::from_rgb(232, 238, 246);
-const MUTED: Color32 = Color32::from_rgb(148, 160, 178);
-const FAINT: Color32 = Color32::from_rgb(110, 121, 140);
-const ACCENT: Color32 = Color32::from_rgb(77, 163, 255);
-const SELECTED_BG: Color32 = Color32::from_rgb(29, 58, 95);
-const PRIMARY: Color32 = Color32::from_rgb(35, 105, 195);
+// Paleta da interface (escura/clara, alternável e persistente)
+pub static LIGHT_THEME: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn pick(dark: (u8, u8, u8), light: (u8, u8, u8)) -> Color32 {
+    let c = if LIGHT_THEME.load(std::sync::atomic::Ordering::Relaxed) {
+        light
+    } else {
+        dark
+    };
+    Color32::from_rgb(c.0, c.1, c.2)
+}
+fn c_bg() -> Color32 { pick((16, 19, 25), (238, 241, 246)) }
+fn c_panel() -> Color32 { pick((21, 25, 34), (246, 248, 251)) }
+fn c_surface() -> Color32 { pick((28, 33, 44), (255, 255, 255)) }
+fn c_card() -> Color32 { pick((24, 29, 39), (255, 255, 255)) }
+fn c_hover() -> Color32 { pick((36, 43, 57), (226, 232, 242)) }
+fn c_border() -> Color32 { pick((42, 49, 63), (203, 211, 224)) }
+fn c_text() -> Color32 { pick((232, 238, 246), (28, 36, 48)) }
+fn c_muted() -> Color32 { pick((148, 160, 178), (92, 104, 122)) }
+fn c_faint() -> Color32 { pick((110, 121, 140), (122, 134, 152)) }
+fn c_accent() -> Color32 { pick((77, 163, 255), (25, 105, 210)) }
+fn c_selected_bg() -> Color32 { pick((29, 58, 95), (205, 226, 250)) }
+fn c_primary() -> Color32 { pick((35, 105, 195), (25, 105, 210)) }
+
+pub fn apply_theme(ctx: &egui::Context, light: bool) {
+    LIGHT_THEME.store(light, std::sync::atomic::Ordering::Relaxed);
+    let mut visuals = if light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    visuals.panel_fill = c_panel();
+    visuals.window_fill = c_card();
+    visuals.extreme_bg_color = c_bg();
+    visuals.faint_bg_color = c_surface();
+    visuals.code_bg_color = c_bg();
+    visuals.selection.bg_fill = c_selected_bg();
+    visuals.selection.stroke.color = c_text();
+    visuals.hyperlink_color = c_accent();
+    visuals.window_corner_radius = egui::CornerRadius::same(12);
+    visuals.menu_corner_radius = egui::CornerRadius::same(10);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, c_border());
+    let radius = egui::CornerRadius::same(9);
+    for widget in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.corner_radius = radius;
+        widget.fg_stroke = egui::Stroke::new(1.0_f32, c_text());
+        widget.bg_stroke = egui::Stroke::new(1.0_f32, c_border());
+    }
+    visuals.widgets.noninteractive.bg_fill = c_panel();
+    visuals.widgets.noninteractive.weak_bg_fill = c_panel();
+    visuals.widgets.inactive.bg_fill = c_surface();
+    visuals.widgets.inactive.weak_bg_fill = c_surface();
+    visuals.widgets.hovered.bg_fill = c_hover();
+    visuals.widgets.hovered.weak_bg_fill = c_hover();
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, c_accent());
+    visuals.widgets.active.bg_fill = c_selected_bg();
+    visuals.widgets.active.weak_bg_fill = c_selected_bg();
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, c_accent());
+    visuals.widgets.open.bg_fill = c_hover();
+    visuals.widgets.open.weak_bg_fill = c_hover();
+    ctx.set_visuals(visuals);
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ViewMode {
@@ -110,6 +166,8 @@ enum Action {
     OpenWithCustom(PathBuf),
     OpenTerminalIn(PathBuf),
     PasteInto(PathBuf),
+    Compress(Vec<PathBuf>, bool),
+    Extract(PathBuf),
 }
 
 type LoadResult = (u64, PathBuf, Result<Vec<Entry>, String>);
@@ -117,6 +175,7 @@ type LoadResult = (u64, PathBuf, Result<Vec<Entry>, String>);
 struct JobOutcome {
     result: Result<(), String>,
     destinations: Vec<PathBuf>,
+    moves: Vec<(PathBuf, PathBuf)>,
     verb: &'static str,
 }
 
@@ -127,6 +186,12 @@ struct Job {
     done: Arc<Mutex<u64>>,
     cancelled: Arc<AtomicBool>,
     rx: Receiver<JobOutcome>,
+}
+
+enum Undo {
+    Trash(Vec<(PathBuf, PathBuf)>),
+    /// (origem, destino) de mover/renomear.
+    Move(Vec<(PathBuf, PathBuf)>),
 }
 
 /// Estado guardado de uma aba inativa.
@@ -171,12 +236,25 @@ pub struct Explora {
     clipboard: Option<(Vec<PathBuf>, bool)>, // (caminhos, é recortar)
     favorites: Vec<PathBuf>,
     mounts: Vec<PathBuf>,
-    undo_trash: Vec<(PathBuf, PathBuf)>, // (original, na lixeira)
+    undo_stack: Vec<Undo>,
     preview_cache: Option<(PathBuf, String)>,
     count_cache: Option<(PathBuf, usize)>,
     entries_version: u64,
     visible_cache: Option<((u64, String, bool, SortBy, bool), Rc<Vec<Rc<Entry>>>)>,
-    saved_settings: (ViewMode, bool, SortBy, bool),
+    saved_settings: (ViewMode, bool, SortBy, bool, bool),
+    light_theme: bool,
+    recursive_search: bool,
+    search_results: Option<Vec<Rc<Entry>>>,
+    search_key: (String, PathBuf, bool),
+    search_rx: Option<Receiver<(u64, Vec<Entry>)>>,
+    search_generation: u64,
+    recents: Vec<PathBuf>,
+    archive_rx: Option<Receiver<Result<String, String>>>,
+    dual_pane: bool,
+    pane2_current: PathBuf,
+    pane2_entries: Vec<Rc<Entry>>,
+    pane2_selected: Option<PathBuf>,
+    theme_applied: bool,
     // Carregamento assíncrono da pasta (interface nunca trava esperando o disco)
     loading: bool,
     load_generation: u64,
@@ -226,7 +304,7 @@ impl Explora {
             ),
             _ => (home, HashSet::new()),
         };
-        let (view, show_hidden, sort_by, ascending) = load_settings(&cfg_dir);
+        let (view, show_hidden, sort_by, ascending, light_theme) = load_settings(&cfg_dir);
         let watch_target = Arc::new(Mutex::new(current.clone()));
         let egui_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
         let watch_rx = spawn_watcher(Arc::clone(&watch_target), Arc::clone(&egui_ctx));
@@ -262,12 +340,25 @@ impl Explora {
             clipboard: None,
             favorites: load_favorites(&cfg_dir),
             mounts: fs_ops::removable_mounts(),
-            undo_trash: Vec::new(),
+            undo_stack: Vec::new(),
             preview_cache: None,
             count_cache: None,
             entries_version: 0,
             visible_cache: None,
-            saved_settings: (view, show_hidden, sort_by, ascending),
+            saved_settings: (view, show_hidden, sort_by, ascending, light_theme),
+            light_theme,
+            theme_applied: false,
+            recursive_search: false,
+            search_results: None,
+            search_key: (String::new(), PathBuf::new(), false),
+            search_rx: None,
+            search_generation: 0,
+            recents: load_recents(),
+            archive_rx: None,
+            dual_pane: false,
+            pane2_current: fs_ops::home_dir(),
+            pane2_entries: Vec::new(),
+            pane2_selected: None,
             loading: false,
             load_generation: 0,
             load_rx: None,
@@ -411,6 +502,7 @@ impl Explora {
             }
             let mut copied: u64 = 0;
             let mut destinations = Vec::new();
+            let mut moves = Vec::new();
             let mut result: Result<(), String> = Ok(());
             for (src, destination, remove_src) in &items {
                 if cancelled_thread.load(AtomicOrdering::Relaxed) {
@@ -440,10 +532,14 @@ impl Explora {
                     break;
                 }
                 destinations.push(destination.clone());
+                if *remove_src {
+                    moves.push((src.clone(), destination.clone()));
+                }
             }
             let _ = tx.send(JobOutcome {
                 result,
                 destinations,
+                moves,
                 verb,
             });
             if let Ok(holder) = ctx_holder.lock() {
@@ -473,6 +569,9 @@ impl Explora {
                     format!("{}: {} itens", outcome.verb, outcome.destinations.len())
                 };
                 self.reload();
+                if !outcome.moves.is_empty() {
+                    self.undo_stack.push(Undo::Move(outcome.moves));
+                }
                 self.anchor = outcome.destinations.first().cloned();
                 self.selected = outcome.destinations.into_iter().collect();
             }
@@ -582,7 +681,7 @@ impl Explora {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "/".to_owned());
                 let active = i == self.active_tab;
-                let fill = if active { ACCENT } else { Color32::from_rgb(35, 42, 56) };
+                let fill = if active { c_accent() } else { Color32::from_rgb(35, 42, 56) };
                 let (rect, response) = ui.allocate_exact_size(
                     Vec2::new(150.0, 28.0),
                     Sense::click(),
@@ -595,7 +694,7 @@ impl Explora {
                     egui::Align2::LEFT_CENTER,
                     truncate(&name, 16),
                     egui::FontId::proportional(13.0),
-                    if active { Color32::WHITE } else { TEXT },
+                    if active { Color32::WHITE } else { c_text() },
                 );
                 let close_rect = Rect::from_center_size(
                     Pos2::new(rect.right() - 14.0, rect.center().y),
@@ -606,7 +705,7 @@ impl Explora {
                     egui::Align2::CENTER_CENTER,
                     "×",
                     egui::FontId::proportional(14.0),
-                    if active { Color32::WHITE } else { MUTED },
+                    if active { Color32::WHITE } else { c_muted() },
                 );
                 if response.clicked() {
                     if let Some(pos) = response.interact_pointer_pos() {
@@ -624,6 +723,17 @@ impl Explora {
             if ui.button("+").on_hover_text("Nova aba (Ctrl+T)").clicked() {
                 new = true;
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Painel duplo").on_hover_text("F3").clicked() {
+                    self.toggle_dual_pane();
+                }
+                ui.checkbox(&mut self.recursive_search, "Busca em subpastas");
+                let label = if self.light_theme { "Tema escuro" } else { "Tema claro" };
+                if ui.button(label).clicked() {
+                    self.light_theme = !self.light_theme;
+                    apply_theme(ui.ctx(), self.light_theme);
+                }
+            });
         });
         if let Some(i) = close {
             self.close_tab(i);
@@ -678,10 +788,282 @@ impl Explora {
 
     /// Lista filtrada/ordenada com cache: só recalcula quando a pasta,
     /// a busca, os ocultos ou a ordenação mudam (não a cada quadro).
+
+
+    fn compress(&mut self, paths: Vec<PathBuf>, tar_gz: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        let base = if paths.len() == 1 {
+            paths[0]
+                .file_stem()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "arquivo".to_owned())
+        } else {
+            "arquivos".to_owned()
+        };
+        let ext = if tar_gz { "tar.gz" } else { "zip" };
+        let dest = fs_ops::unique_destination(&self.current, &format!("{base}.{ext}"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.archive_rx = Some(rx);
+        self.status = format!("Compactando para {}...", dest.display());
+        let ctx_holder = Arc::clone(&self.egui_ctx);
+        std::thread::spawn(move || {
+            let result = if tar_gz {
+                crate::archive::compress_tar_gz(&paths, &dest)
+            } else {
+                crate::archive::compress_zip(&paths, &dest)
+            };
+            let _ = tx.send(result.map(|_| format!("Compactado: {}", dest.display())));
+            if let Ok(holder) = ctx_holder.lock() {
+                if let Some(ctx) = holder.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn extract_archive(&mut self, path: PathBuf) {
+        let dest = self.current.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.archive_rx = Some(rx);
+        self.status = format!("Descompactando {}...", path.display());
+        let ctx_holder = Arc::clone(&self.egui_ctx);
+        std::thread::spawn(move || {
+            let result = crate::archive::extract(&path, &dest)
+                .map(|n| format!("Descompactados {n} arquivo(s) de {}", path.display()));
+            let _ = tx.send(result);
+            if let Ok(holder) = ctx_holder.lock() {
+                if let Some(ctx) = holder.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+
+    fn set_default_app(&mut self, entry: &Entry, app: &fs_ops::DesktopApp) {
+        let Some(mime) = entry
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(fs_ops::mime_for_extension)
+        else {
+            self.error = Some("Tipo de arquivo desconhecido.".to_owned());
+            return;
+        };
+        if app.id.is_empty() {
+            self.error = Some("Programa sem arquivo .desktop.".to_owned());
+            return;
+        }
+        match clean_command("xdg-mime")
+            .args(["default", &app.id, mime])
+            .status()
+        {
+            Ok(status) if status.success() => {
+                self.status = format!("{} agora abre {} por padrão.", app.name, mime);
+            }
+            Ok(status) => {
+                self.error = Some(format!("xdg-mime saiu com {status}"));
+            }
+            Err(e) => {
+                self.error = Some(format!("Não foi possível definir padrão: {e}"));
+            }
+        }
+    }
+
+
+    fn toggle_dual_pane(&mut self) {
+        self.dual_pane = !self.dual_pane;
+        if self.dual_pane {
+            if self.pane2_current == self.current {
+                self.pane2_current = self
+                    .current
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(fs_ops::home_dir);
+            }
+            self.reload_pane2();
+        }
+    }
+
+    fn reload_pane2(&mut self) {
+        self.pane2_entries = fs_ops::list_dir(&self.pane2_current)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| self.show_hidden || !e.name().starts_with('.'))
+            .map(Rc::new)
+            .collect();
+        self.pane2_entries
+            .sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| {
+                fs_ops::natural_cmp(&a.name_lower, &b.name_lower)
+            }));
+    }
+
+    fn pane2_ui(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+        ui.horizontal(|ui| {
+            if ui.button("↑").on_hover_text("Pasta acima").clicked() {
+                if let Some(parent) = self.pane2_current.parent() {
+                    self.pane2_current = parent.to_path_buf();
+                    self.reload_pane2();
+                }
+            }
+            ui.label(
+                RichText::new(self.pane2_current.display().to_string())
+                    .small()
+                    .strong(),
+            );
+        });
+        ui.separator();
+        let area = ui.max_rect();
+        self.drop_targets.push((area, self.pane2_current.clone()));
+        let entries = self.pane2_entries.clone();
+        egui::ScrollArea::vertical()
+            .id_salt("painel2")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for entry in &entries {
+                    let selected = self.pane2_selected.as_ref() == Some(&entry.path);
+                    let (rect, response) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 32.0),
+                        Sense::click_and_drag(),
+                    );
+                    if entry.is_dir {
+                        self.drop_targets.push((rect, entry.path.clone()));
+                    }
+                    let painter = ui.painter();
+                    if selected {
+                        painter.rect_filled(rect, 8.0, c_selected_bg());
+                    } else if response.hovered() {
+                        painter.rect_filled(rect, 8.0, c_hover());
+                    }
+                    let icon_rect = Rect::from_min_size(
+                        Pos2::new(rect.left() + 6.0, rect.center().y - 11.0),
+                        Vec2::splat(22.0),
+                    );
+                    icon::draw_in(painter, icon_rect, entry);
+                    painter.text(
+                        Pos2::new(rect.left() + 36.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        truncate(&entry.name(), 34),
+                        FontId::proportional(13.5),
+                        c_text(),
+                    );
+                    if response.clicked() {
+                        self.pane2_selected = Some(entry.path.clone());
+                    }
+                    if response.double_clicked() {
+                        if entry.is_dir {
+                            self.pane2_current = entry.path.clone();
+                            self.pane2_selected = None;
+                            self.reload_pane2();
+                        } else {
+                            *action = Some(Action::Open(entry.clone()));
+                        }
+                    }
+                    if response.drag_started() {
+                        self.pane2_selected = Some(entry.path.clone());
+                        self.drag_paths = vec![entry.path.clone()];
+                        self.drag_start = ui.input(|i| i.pointer.interact_pos());
+                        self.dragging = false;
+                    }
+                    if response.dragged() {
+                        if let (Some(start), Some(pos)) =
+                            (self.drag_start, ui.input(|i| i.pointer.interact_pos()))
+                        {
+                            if start.distance(pos) > 6.0 {
+                                self.dragging = true;
+                            }
+                        }
+                    }
+                    if response.drag_stopped() {
+                        if self.dragging {
+                            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                                let ctrl = ui.input(|i| i.modifiers.ctrl);
+                                let target = self
+                                    .drop_targets
+                                    .iter()
+                                    .rev()
+                                    .find(|(r, path)| {
+                                        r.contains(pos)
+                                            && *path != self.pane2_current
+                                            && !self.drag_paths.contains(path)
+                                    })
+                                    .map(|(_, path)| path.clone());
+                                if let Some(target) = target {
+                                    let paths = self.drag_paths.clone();
+                                    self.transfer(&paths, &target, !ctrl);
+                                    self.reload_pane2();
+                                }
+                            }
+                        }
+                        self.dragging = false;
+                        self.drag_paths.clear();
+                        self.drag_start = None;
+                    }
+                }
+            });
+    }
+
+    fn poll_archive(&mut self) {
+        if let Some(rx) = &self.archive_rx {
+            if let Ok(result) = rx.try_recv() {
+                match result {
+                    Ok(message) => self.status = message,
+                    Err(message) => self.error = Some(message),
+                }
+                self.archive_rx = None;
+                self.reload();
+            }
+        }
+    }
+
+    fn poll_search(&mut self) {
+        if let Some(rx) = &self.search_rx {
+            if let Ok((generation, results)) = rx.try_recv() {
+                if generation == self.search_generation {
+                    self.status = format!("{} resultado(s) nas subpastas", results.len());
+                    self.search_results = Some(results.into_iter().map(Rc::new).collect());
+                    self.entries_version += 1;
+                    self.visible_cache = None;
+                }
+                self.search_rx = None;
+            }
+        }
+        let key = (
+            self.search.trim().to_lowercase(),
+            self.current.clone(),
+            self.recursive_search,
+        );
+        if key != self.search_key {
+            self.search_key = key.clone();
+            self.search_results = None;
+            if key.2 && !key.0.is_empty() {
+                self.search_generation += 1;
+                let generation = self.search_generation;
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.search_rx = Some(rx);
+                let root = key.1.clone();
+                let needle = key.0.clone();
+                let show_hidden = self.show_hidden;
+                let ctx_holder = Arc::clone(&self.egui_ctx);
+                std::thread::spawn(move || {
+                    let results = fs_ops::search_recursive(&root, &needle, show_hidden, 5000);
+                    let _ = tx.send((generation, results));
+                    if let Ok(holder) = ctx_holder.lock() {
+                        if let Some(ctx) = holder.as_ref() {
+                            ctx.request_repaint();
+                        }
+                    }
+                });
+            }
+        }
+    }
+
     fn visible_entries(&mut self) -> Rc<Vec<Rc<Entry>>> {
         let key = (
             self.entries_version,
-            self.search.clone(),
+            format!("{}|{}", self.search, self.recursive_search),
             self.show_hidden,
             self.sort_by,
             self.ascending,
@@ -692,8 +1074,15 @@ impl Explora {
             }
         }
         let needle = self.search.trim().to_lowercase();
-        let mut visible: Vec<Rc<Entry>> = self
-            .entries
+        let source: &[Rc<Entry>] = if self.recursive_search && !needle.is_empty() {
+            match &self.search_results {
+                Some(results) => results,
+                None => &self.entries,
+            }
+        } else {
+            &self.entries
+        };
+        let mut visible: Vec<Rc<Entry>> = source
             .iter()
             .filter(|e| self.show_hidden || !e.name().starts_with('.'))
             .filter(|e| needle.is_empty() || e.name_lower.contains(&needle))
@@ -965,6 +1354,7 @@ impl Explora {
     fn transfer(&mut self, sources: &[PathBuf], dest_dir: &Path, cut: bool) -> bool {
         let mut job_items: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
         let mut moved: Vec<PathBuf> = Vec::new();
+        let mut moved_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
         for src in sources {
             if !src.exists() {
                 self.error = Some(format!("{} não existe mais.", src.display()));
@@ -983,12 +1373,14 @@ impl Explora {
                 .unwrap_or_else(|| "item".to_owned());
             let destination = fs_ops::unique_destination(dest_dir, &name);
             if cut && fs::rename(src, &destination).is_ok() {
+                moved_pairs.push((src.clone(), destination.clone()));
                 moved.push(destination);
             } else {
                 job_items.push((src.clone(), destination, cut));
             }
         }
         if !moved.is_empty() {
+            self.undo_stack.push(Undo::Move(moved_pairs));
             self.status = if moved.len() == 1 {
                 format!("Movido para {}", moved[0].display())
             } else {
@@ -1091,6 +1483,8 @@ impl Explora {
                 self.open_terminal();
                 self.current = previous;
             }
+            Action::Compress(paths, tar_gz) => self.compress(paths, tar_gz),
+            Action::Extract(path) => self.extract_archive(path),
             Action::PasteInto(path) => {
                 let previous = self.current.clone();
                 self.current = path;
@@ -1109,46 +1503,83 @@ impl Explora {
                 save_favorites(&self.config_dir, &self.favorites);
             }
             Action::UndoTrash => {
-                let items = std::mem::take(&mut self.undo_trash);
-                let mut restored = 0usize;
-                let mut failed: Vec<(PathBuf, PathBuf)> = Vec::new();
-                for (original, trashed) in items {
-                    let parent = original.parent().map(|p| p.to_path_buf());
-                    match parent {
-                        Some(parent) if parent.is_dir() => {
-                            let name = original
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            let destination = fs_ops::unique_destination(&parent, &name);
-                            let result = fs::rename(&trashed, &destination)
-                                .map_err(|e| e.to_string())
-                                .or_else(|_| {
-                                    fs_ops::copy_recursive(&trashed, &destination)
-                                        .and_then(|_| fs_ops::remove_recursive(&trashed))
-                                });
-                            match result {
-                                Ok(()) => restored += 1,
-                                Err(e) => {
-                                    self.error = Some(format!("Falha ao restaurar: {e}"));
+                match self.undo_stack.pop() {
+                    Some(Undo::Trash(items)) => {
+                        let mut restored = 0usize;
+                        let mut failed: Vec<(PathBuf, PathBuf)> = Vec::new();
+                        for (original, trashed) in items {
+                            let parent = original.parent().map(|p| p.to_path_buf());
+                            match parent {
+                                Some(parent) if parent.is_dir() => {
+                                    let name = original
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default();
+                                    let destination =
+                                        fs_ops::unique_destination(&parent, &name);
+                                    let result = fs::rename(&trashed, &destination)
+                                        .map_err(|e| e.to_string())
+                                        .or_else(|_| {
+                                            fs_ops::copy_recursive(&trashed, &destination)
+                                                .and_then(|_| {
+                                                    fs_ops::remove_recursive(&trashed)
+                                                })
+                                        });
+                                    match result {
+                                        Ok(()) => restored += 1,
+                                        Err(e) => {
+                                            self.error =
+                                                Some(format!("Falha ao restaurar: {e}"));
+                                            failed.push((original, trashed));
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    self.error = Some(
+                                        "A pasta original não existe mais.".to_owned(),
+                                    );
                                     failed.push((original, trashed));
                                 }
                             }
                         }
-                        _ => {
-                            self.error = Some("A pasta original não existe mais.".to_owned());
-                            failed.push((original, trashed));
+                        if !failed.is_empty() {
+                            self.undo_stack.push(Undo::Trash(failed));
+                        }
+                        if restored > 0 {
+                            self.status = if restored == 1 {
+                                "Restaurado da lixeira.".to_owned()
+                            } else {
+                                format!("Restaurados {restored} itens da lixeira.")
+                            };
+                            self.reload();
                         }
                     }
-                }
-                self.undo_trash = failed;
-                if restored > 0 {
-                    self.status = if restored == 1 {
-                        "Restaurado da lixeira.".to_owned()
-                    } else {
-                        format!("Restaurados {restored} itens da lixeira.")
-                    };
-                    self.reload();
+                    Some(Undo::Move(pairs)) => {
+                        let mut restored = 0usize;
+                        for (original, current) in pairs.into_iter().rev() {
+                            if !current.exists() || original.exists() {
+                                continue;
+                            }
+                            let result = fs::rename(&current, &original)
+                                .map_err(|e| e.to_string())
+                                .or_else(|_| {
+                                    fs_ops::copy_recursive(&current, &original)
+                                        .and_then(|_| fs_ops::remove_recursive(&current))
+                                });
+                            match result {
+                                Ok(()) => restored += 1,
+                                Err(e) => {
+                                    self.error =
+                                        Some(format!("Falha ao desfazer: {e}"));
+                                }
+                            }
+                        }
+                        if restored > 0 {
+                            self.status = "Desfeito.".to_owned();
+                            self.reload();
+                        }
+                    }
+                    None => {}
                 }
             }
         }
@@ -1204,6 +1635,10 @@ impl Explora {
                 }
                 match fs::rename(&path, &destination) {
                     Ok(()) => {
+                        if destination != path {
+                            self.undo_stack
+                                .push(Undo::Move(vec![(path.clone(), destination.clone())]));
+                        }
                         self.dialog = Dialog::None;
                         self.reload();
                         self.select_only(destination);
@@ -1228,7 +1663,7 @@ impl Explora {
                 self.dialog = Dialog::None;
                 if !trashed_items.is_empty() {
                     let count = trashed_items.len();
-                    self.undo_trash = trashed_items;
+                    self.undo_stack.push(Undo::Trash(trashed_items));
                     self.clear_selection();
                     self.reload();
                     self.status = if count == 1 {
@@ -1293,7 +1728,7 @@ impl Explora {
             focused,
             Some(id) if id == Id::new("search") || id == Id::new("path_input") || id == Id::new("dialog_input")
         );
-        let (ctrl_l, ctrl_f, ctrl_h, f5, alt_left, alt_right, alt_up, backspace, delete, f2, enter, escape, ctrl_c, ctrl_x, ctrl_v, ctrl_t, ctrl_w, ctrl_tab, ctrl_alt_t, ctrl_d, ctrl_z, ctrl_a, shift_held, down, up, right, left, page_down, page_up, home_key, end_key) =
+        let (ctrl_l, ctrl_f, ctrl_h, f5, alt_left, alt_right, alt_up, backspace, delete, f2, enter, escape, ctrl_c, ctrl_x, ctrl_v, ctrl_t, ctrl_w, ctrl_tab, ctrl_alt_t, f3, ctrl_d, ctrl_z, ctrl_a, shift_held, down, up, right, left, page_down, page_up, home_key, end_key) =
             ctx.input(|i| {
                 let ctrl = i.modifiers.ctrl;
                 (
@@ -1316,6 +1751,7 @@ impl Explora {
                     ctrl && i.key_pressed(Key::W),
                     ctrl && i.key_pressed(Key::Tab),
                     ctrl && i.modifiers.alt && i.key_pressed(Key::T),
+                    i.key_pressed(Key::F3),
                     ctrl && i.key_pressed(Key::D),
                     ctrl && i.key_pressed(Key::Z),
                     ctrl && i.key_pressed(Key::A),
@@ -1378,11 +1814,13 @@ impl Explora {
                 let next = (self.active_tab + 1) % self.tabs.len();
                 self.switch_tab(next);
             }
+        } else if f3 {
+            self.toggle_dual_pane();
         } else if ctrl_alt_t {
             *action = Some(Action::OpenTerminal);
         } else if ctrl_v {
             *action = Some(Action::Paste);
-        } else if ctrl_z && !self.undo_trash.is_empty() {
+        } else if ctrl_z && !self.undo_stack.is_empty() {
             *action = Some(Action::UndoTrash);
         } else if ctrl_a {
             self.selected = visible.iter().map(|e| e.path.clone()).collect();
@@ -1504,13 +1942,13 @@ impl Explora {
             icon::draw(ui, &logo, 32.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new("Explora").size(18.0).strong().color(TEXT));
-                ui.label(RichText::new(concat!("arquivos · v", env!("CARGO_PKG_VERSION"))).small().color(FAINT));
+                ui.label(RichText::new("Explora").size(18.0).strong().color(c_text()));
+                ui.label(RichText::new(concat!("arquivos · v", env!("CARGO_PKG_VERSION"))).small().color(c_faint()));
             });
         });
         ui.add_space(10.0);
 
-        ui.label(RichText::new("LOCAIS").small().strong().color(FAINT));
+        ui.label(RichText::new("LOCAIS").small().strong().color(c_faint()));
         ui.add_space(4.0);
         for (label, path) in self.places_cache.clone() {
             let is_current = path == self.current;
@@ -1523,7 +1961,7 @@ impl Explora {
 
         if !self.mounts.is_empty() {
             ui.add_space(10.0);
-            ui.label(RichText::new("DISPOSITIVOS").small().strong().color(FAINT));
+            ui.label(RichText::new("DISPOSITIVOS").small().strong().color(c_faint()));
             ui.add_space(4.0);
             for mount in self.mounts.clone() {
                 let label = mount
@@ -1540,10 +1978,10 @@ impl Explora {
         }
 
         ui.add_space(10.0);
-        ui.label(RichText::new("FAVORITOS").small().strong().color(FAINT));
+        ui.label(RichText::new("FAVORITOS").small().strong().color(c_faint()));
         ui.add_space(4.0);
         if self.favorites.is_empty() {
-            ui.label(RichText::new("Nenhuma pasta favoritada.").color(MUTED));
+            ui.label(RichText::new("Nenhuma pasta favoritada.").color(c_muted()));
             ui.add_space(2.0);
         }
         for favorite in self.favorites.clone() {
@@ -1580,13 +2018,33 @@ impl Explora {
         ui.add_space(12.0);
         ui.separator();
         ui.add_space(6.0);
+        if !self.recents.is_empty() {
+            ui.add_space(10.0);
+            ui.label(RichText::new("RECENTES").small().strong().color(c_faint()));
+            ui.add_space(4.0);
+            for recent in self.recents.clone() {
+                let label = recent
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| recent.display().to_string());
+                let response = place_row(ui, &label, &recent, false);
+                if response.clicked() {
+                    if recent.is_dir() {
+                        *action = Some(Action::Navigate(recent.clone()));
+                    } else if let Some(parent) = recent.parent() {
+                        *action = Some(Action::Navigate(parent.to_path_buf()));
+                    }
+                }
+                response.on_hover_text(recent.display().to_string());
+            }
+        }
         if let Some(free) = self.free_cache {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Livre aqui:").color(MUTED));
+                ui.label(RichText::new("Livre aqui:").color(c_muted()));
                 ui.label(
                     RichText::new(fs_ops::human_size(free))
                         .strong()
-                        .color(TEXT),
+                        .color(c_text()),
                 );
             });
         }
@@ -1634,7 +2092,7 @@ impl Explora {
                     self.go_to_typed_path();
                 }
                 if ui
-                    .add(egui::Button::new(RichText::new("Ir").color(Color32::WHITE)).fill(PRIMARY))
+                    .add(egui::Button::new(RichText::new("Ir").color(Color32::WHITE)).fill(c_primary()))
                     .clicked()
                 {
                     self.go_to_typed_path();
@@ -1646,8 +2104,8 @@ impl Explora {
                 // Breadcrumb numa cápsula, como Nautilus/Dolphin
                 let breadcrumb_max = (ui.available_width() - 110.0).max(160.0);
                 egui::Frame::new()
-                    .fill(BG)
-                    .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                    .fill(c_bg())
+                    .stroke(egui::Stroke::new(1.0_f32, c_border()))
                     .corner_radius(10)
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
@@ -1665,7 +2123,7 @@ impl Explora {
                             ancestors.reverse();
                             for (i, ancestor) in ancestors.iter().enumerate() {
                                 if i > 0 {
-                                    ui.label(RichText::new("›").color(FAINT));
+                                    ui.label(RichText::new("›").color(c_faint()));
                                 }
                                 let label = if ancestor.as_path() == Path::new("/") {
                                     "Raiz".to_owned()
@@ -1679,7 +2137,7 @@ impl Explora {
                                 let text = if is_last {
                                     RichText::new(label).strong().color(Color32::WHITE)
                                 } else {
-                                    RichText::new(label).color(MUTED)
+                                    RichText::new(label).color(c_muted())
                                 };
                                 if ui.selectable_label(is_last, text).clicked() && !is_last {
                                     *action = Some(Action::Navigate(ancestor.clone()));
@@ -1711,8 +2169,8 @@ impl Explora {
 
             // Controle segmentado Lista | Grade
             egui::Frame::new()
-                .fill(BG)
-                .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                .fill(c_bg())
+                .stroke(egui::Stroke::new(1.0_f32, c_border()))
                 .corner_radius(10)
                 .inner_margin(egui::Margin::symmetric(4, 6))
                 .show(ui, |ui| {
@@ -1847,6 +2305,23 @@ impl Explora {
             ui.close_menu();
         }
         ui.separator();
+        ui.menu_button(format!("Compactar{suffix}"), |ui| {
+            if ui.button("Arquivo .zip").clicked() {
+                *action = Some(Action::Compress(paths.to_vec(), false));
+                ui.close_menu();
+            }
+            if ui.button("Arquivo .tar.gz").clicked() {
+                *action = Some(Action::Compress(paths.to_vec(), true));
+                ui.close_menu();
+            }
+        });
+        if !many && crate::archive::is_archive(&entry.path)
+            && ui.button("Descompactar aqui").clicked()
+        {
+            *action = Some(Action::Extract(entry.path.clone()));
+            ui.close_menu();
+        }
+        ui.separator();
         if ui.button(format!("Mover para a lixeira{suffix}")).clicked() {
             *action = Some(Action::Delete(paths.to_vec()));
             ui.close_menu();
@@ -1969,7 +2444,7 @@ impl Explora {
                 Pos2::new(header_rect.left(), header_rect.bottom()),
                 Pos2::new(header_rect.right(), header_rect.bottom()),
             ],
-            egui::Stroke::new(1.0_f32, BORDER),
+            egui::Stroke::new(1.0_f32, c_border()),
         );
         let columns = [
             ("NOME", header_rect.left() + 48.0, SortBy::Name),
@@ -1990,9 +2465,9 @@ impl Explora {
                 text,
                 FontId::proportional(11.5),
                 if response.hovered() || self.sort_by == sort {
-                    TEXT
+                    c_text()
                 } else {
-                    FAINT
+                    c_faint()
                 },
             );
             if response.clicked() {
@@ -2021,14 +2496,14 @@ impl Explora {
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click_and_drag());
             let painter = ui.painter().clone();
             if is_selected {
-                painter.rect_filled(rect, 9.0, SELECTED_BG);
+                painter.rect_filled(rect, 9.0, c_selected_bg());
                 let bar = Rect::from_min_max(
                     Pos2::new(rect.left(), rect.top() + 7.0),
                     Pos2::new(rect.left() + 3.0, rect.bottom() - 7.0),
                 );
-                painter.rect_filled(bar, 2.0, ACCENT);
+                painter.rect_filled(bar, 2.0, c_accent());
             } else if response.hovered() {
-                painter.rect_filled(rect, 9.0, HOVER);
+                painter.rect_filled(rect, 9.0, c_hover());
             }
             let _ = index;
             let icon_rect = Rect::from_min_size(
@@ -2047,7 +2522,7 @@ impl Explora {
             let text_color = if is_selected {
                 Color32::WHITE
             } else {
-                TEXT
+                c_text()
             };
             let name_clip = Rect::from_min_max(
                 Pos2::new(rect.left() + 48.0, rect.top()),
@@ -2066,14 +2541,14 @@ impl Explora {
                 Align2::LEFT_CENTER,
                 &size_text,
                 FontId::proportional(13.0),
-                MUTED,
+                c_muted(),
             );
             painter.text(
                 Pos2::new(rect.right() - 140.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 &entry.date_label(),
                 FontId::proportional(13.0),
-                MUTED,
+                c_muted(),
             );
 
             self.item_interaction(ui, &response, entry, index, visible, action);
@@ -2115,14 +2590,14 @@ impl Explora {
                     ui.allocate_exact_size(Vec2::new(118.0, 132.0), Sense::click_and_drag());
                 let painter = ui.painter().clone();
                 if is_selected {
-                    painter.rect_filled(rect, 12.0, SELECTED_BG);
-                    painter.rect_stroke(rect, 12.0, egui::Stroke::new(1.5_f32, ACCENT), egui::StrokeKind::Inside);
+                    painter.rect_filled(rect, 12.0, c_selected_bg());
+                    painter.rect_stroke(rect, 12.0, egui::Stroke::new(1.5_f32, c_accent()), egui::StrokeKind::Inside);
                 } else if response.hovered() {
-                    painter.rect_filled(rect, 12.0, HOVER);
-                    painter.rect_stroke(rect, 12.0, egui::Stroke::new(1.0_f32, BORDER), egui::StrokeKind::Inside);
+                    painter.rect_filled(rect, 12.0, c_hover());
+                    painter.rect_stroke(rect, 12.0, egui::Stroke::new(1.0_f32, c_border()), egui::StrokeKind::Inside);
                 } else {
-                    painter.rect_filled(rect, 12.0, CARD);
-                    painter.rect_stroke(rect, 12.0, egui::Stroke::new(1.0_f32, BORDER), egui::StrokeKind::Inside);
+                    painter.rect_filled(rect, 12.0, c_card());
+                    painter.rect_stroke(rect, 12.0, egui::Stroke::new(1.0_f32, c_border()), egui::StrokeKind::Inside);
                 }
                 if !entry.is_dir && thumbs::is_image(&entry.path) {
                     let thumb_rect = Rect::from_min_max(
@@ -2162,7 +2637,7 @@ impl Explora {
                     if is_selected {
                         Color32::WHITE
                     } else {
-                        TEXT
+                        c_text()
                     },
                     108.0,
                 );
@@ -2188,7 +2663,7 @@ impl Explora {
                     Align2::CENTER_CENTER,
                     &detail,
                     FontId::proportional(11.5),
-                    MUTED,
+                    c_muted(),
                 );
 
                 self.item_interaction(ui, &response, entry, index, visible, action);
@@ -2210,8 +2685,8 @@ impl Explora {
         ui.add_space(6.0);
         ui.vertical_centered(|ui| {
             egui::Frame::new()
-                .fill(SURFACE)
-                .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                .fill(c_surface())
+                .stroke(egui::Stroke::new(1.0_f32, c_border()))
                 .corner_radius(16)
                 .inner_margin(egui::Margin::same(16))
                 .show(ui, |ui| {
@@ -2318,10 +2793,10 @@ impl Explora {
             };
             if !preview.trim().is_empty() {
                 ui.add_space(8.0);
-                ui.label(RichText::new("PRÉVIA").small().strong().color(FAINT));
+                ui.label(RichText::new("PRÉVIA").small().strong().color(c_faint()));
                 egui::Frame::new()
-                    .fill(BG)
-                    .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                    .fill(c_bg())
+                    .stroke(egui::Stroke::new(1.0_f32, c_border()))
                     .corner_radius(10)
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
@@ -2346,7 +2821,7 @@ impl Explora {
                             .strong()
                             .color(Color32::WHITE),
                     )
-                    .fill(PRIMARY),
+                    .fill(c_primary()),
                 )
                 .clicked()
             {
@@ -2373,6 +2848,52 @@ impl Explora {
                 }
             });
         });
+        if let Some(mode) = mode {
+            ui.add_space(8.0);
+            ui.label(RichText::new("PERMISSÕES").small().strong().color(c_faint()));
+            let mut new_mode = mode & 0o777;
+            for (label, shift) in [("Dono", 6), ("Grupo", 3), ("Outros", 0)] {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    for (bit, name) in [(4u32, "ler"), (2, "escrever"), (1, "executar")] {
+                        let mut on = new_mode & (bit << shift) != 0;
+                        if ui.checkbox(&mut on, name).changed() {
+                            if on {
+                                new_mode |= bit << shift;
+                            } else {
+                                new_mode &= !(bit << shift);
+                            }
+                        }
+                    }
+                });
+            }
+            if new_mode != mode & 0o777 {
+                match set_permissions(&entry.path, new_mode) {
+                    Ok(()) => {
+                        self.meta_cache = None;
+                        self.status = format!("Permissões: {new_mode:o}");
+                    }
+                    Err(e) => {
+                        self.error = Some(format!("Não foi possível mudar permissões: {e}"));
+                    }
+                }
+            }
+        }
+
+        if !entry.is_dir {
+            let apps = self.apps_for(entry);
+            if !apps.is_empty() {
+                ui.add_space(8.0);
+                ui.label(RichText::new("ABRIR SEMPRE COM").small().strong().color(c_faint()));
+                for app in &apps {
+                    if ui.button(&app.name).clicked() {
+                        self.set_default_app(entry, app);
+                    }
+                }
+            }
+        }
+
+
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -2479,6 +3000,10 @@ impl Explora {
                 *holder = Some(ctx.clone());
             }
         }
+        if !self.theme_applied {
+            self.theme_applied = true;
+            apply_theme(ctx, self.light_theme);
+        }
         self.poll_load();
         self.poll_job();
         self.thumbs.poll(ctx);
@@ -2506,6 +3031,8 @@ impl Explora {
         }
         self.drop_targets.clear();
         self.item_rects.clear();
+        self.poll_archive();
+        self.poll_search();
         let mut action: Option<Action> = None;
         let visible = self.visible_entries();
         self.keyboard(ctx, &mut action, &visible);
@@ -2513,7 +3040,7 @@ impl Explora {
         egui::TopBottomPanel::top("abas")
             .frame(
                 egui::Frame::new()
-                    .fill(PANEL)
+                    .fill(c_panel())
                     .inner_margin(egui::Margin::symmetric(12, 5)),
             )
             .show(ctx, |ui| {
@@ -2523,7 +3050,7 @@ impl Explora {
         egui::TopBottomPanel::top("barra")
             .frame(
                 egui::Frame::new()
-                    .fill(PANEL)
+                    .fill(c_panel())
                     .inner_margin(egui::Margin::symmetric(12, 10)),
             )
             .show(ctx, |ui| {
@@ -2533,7 +3060,7 @@ impl Explora {
         egui::TopBottomPanel::bottom("status")
             .frame(
                 egui::Frame::new()
-                    .fill(PANEL)
+                    .fill(c_panel())
                     .inner_margin(egui::Margin::symmetric(10, 5)),
             )
             .show(ctx, |ui| {
@@ -2587,7 +3114,7 @@ impl Explora {
                         ui.spinner();
                         ui.weak("carregando...");
                     }
-                    if !self.undo_trash.is_empty() && ui.button("Desfazer").clicked() {
+                    if !self.undo_stack.is_empty() && ui.button("Desfazer").clicked() {
                         action = Some(Action::UndoTrash);
                     }
                     if let Some(job) = &self.job {
@@ -2621,7 +3148,7 @@ impl Explora {
             .min_width(170.0)
             .frame(
                 egui::Frame::new()
-                    .fill(PANEL)
+                    .fill(c_panel())
                     .inner_margin(egui::Margin::symmetric(12, 12)),
             )
             .show(ctx, |ui| {
@@ -2632,14 +3159,27 @@ impl Explora {
                     });
             });
 
-        if let Some(entry) = self.selected_entry() {
+        if self.dual_pane {
+            egui::SidePanel::right("painel-duplo")
+                .resizable(true)
+                .default_width(340.0)
+                .min_width(240.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(c_panel())
+                        .inner_margin(egui::Margin::symmetric(12, 8)),
+                )
+                .show(ctx, |ui| {
+                    self.pane2_ui(ui, &mut action);
+                });
+        } else if let Some(entry) = self.selected_entry() {
             egui::SidePanel::right("detalhes")
                 .resizable(true)
                 .default_width(262.0)
                 .min_width(220.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(PANEL)
+                        .fill(c_panel())
                         .inner_margin(egui::Margin::symmetric(12, 8)),
                 )
                 .show(ctx, |ui| {
@@ -2654,7 +3194,7 @@ impl Explora {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(BG)
+                    .fill(c_bg())
                     .inner_margin(egui::Margin::same(14)),
             )
             .show(ctx, |ui| {
@@ -2758,7 +3298,7 @@ impl Explora {
                         painter.rect_stroke(
                             band,
                             4.0,
-                            egui::Stroke::new(1.0_f32, ACCENT),
+                            egui::Stroke::new(1.0_f32, c_accent()),
                             egui::StrokeKind::Inside,
                         );
                         ctx.request_repaint();
@@ -2786,7 +3326,7 @@ impl Explora {
                     painter.rect_stroke(
                         *rect,
                         9.0,
-                        egui::Stroke::new(2.0_f32, ACCENT),
+                        egui::Stroke::new(2.0_f32, c_accent()),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -2802,11 +3342,11 @@ impl Explora {
                     pos + Vec2::new(14.0, 14.0),
                     Vec2::new(170.0, 30.0),
                 );
-                painter.rect_filled(ghost, 8.0, SELECTED_BG);
+                painter.rect_filled(ghost, 8.0, c_selected_bg());
                 painter.rect_stroke(
                     ghost,
                     8.0,
-                    egui::Stroke::new(1.0_f32, ACCENT),
+                    egui::Stroke::new(1.0_f32, c_accent()),
                     egui::StrokeKind::Inside,
                 );
                 painter.with_clip_rect(ghost).text(
@@ -2827,7 +3367,7 @@ impl Explora {
         }
 
         // Persiste preferências quando mudam
-        let current_settings = (self.view, self.show_hidden, self.sort_by, self.ascending);
+        let current_settings = (self.view, self.show_hidden, self.sort_by, self.ascending, self.light_theme);
         if current_settings != self.saved_settings {
             save_settings(&self.config_dir, current_settings);
             self.saved_settings = current_settings;
@@ -2883,11 +3423,12 @@ fn config_dir() -> PathBuf {
         .join("explora")
 }
 
-fn load_settings(dir: &Path) -> (ViewMode, bool, SortBy, bool) {
+fn load_settings(dir: &Path) -> (ViewMode, bool, SortBy, bool, bool) {
     let mut view = ViewMode::List;
     let mut hidden = false;
     let mut sort = SortBy::Name;
     let mut ascending = true;
+    let mut light = false;
     if let Ok(content) = fs::read_to_string(dir.join("config.txt")) {
         for line in content.lines() {
             let Some((key, value)) = line.split_once('=') else {
@@ -2898,25 +3439,69 @@ fn load_settings(dir: &Path) -> (ViewMode, bool, SortBy, bool) {
                 ("ocultos", "sim") => hidden = true,
                 ("ordenar", v) => sort = SortBy::from_str(v),
                 ("direcao", "decrescente") => ascending = false,
+                ("tema", "claro") => light = true,
                 _ => {}
             }
         }
     }
-    (view, hidden, sort, ascending)
+    (view, hidden, sort, ascending, light)
 }
 
-fn save_settings(dir: &Path, settings: (ViewMode, bool, SortBy, bool)) {
+fn save_settings(dir: &Path, settings: (ViewMode, bool, SortBy, bool, bool)) {
     let dir = dir.to_path_buf();
     if fs::create_dir_all(&dir).is_ok() {
         let content = format!(
-            "visao={}\nocultos={}\nordenar={}\ndirecao={}\n",
+            "visao={}\nocultos={}\nordenar={}\ndirecao={}\ntema={}\n",
             if settings.0 == ViewMode::Grid { "grade" } else { "lista" },
             if settings.1 { "sim" } else { "nao" },
             settings.2.as_str(),
             if settings.3 { "crescente" } else { "decrescente" },
+            if settings.4 { "claro" } else { "escuro" },
         );
         let _ = fs::write(dir.join("config.txt"), content);
     }
+}
+
+fn load_recents() -> Vec<PathBuf> {
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| fs_ops::home_dir().join(".local/share"));
+    let Ok(content) = fs::read_to_string(data_home.join("recently-used.xbel")) else {
+        return Vec::new();
+    };
+    let mut recents = Vec::new();
+    for part in content.split("href=\"file://").skip(1) {
+        if let Some(end) = part.find('"') {
+            let raw = &part[..end];
+            let decoded = percent_decode(raw);
+            let path = PathBuf::from(decoded);
+            if path.exists() && !recents.contains(&path) {
+                recents.push(path);
+            }
+        }
+        if recents.len() >= 8 {
+            break;
+        }
+    }
+    recents
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(value) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn load_favorites(dir: &Path) -> Vec<PathBuf> {
@@ -2978,6 +3563,11 @@ fn compute_places() -> Vec<(String, PathBuf)> {
 /// Observa a pasta atual com inotify e avisa quando algo muda nela,
 /// para a lista se atualizar sozinha (como Dolphin/Nautilus/Thunar)
 /// sem polling e sem precisar apertar F5.
+fn set_permissions(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
 fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_owned()
@@ -3068,20 +3658,20 @@ fn nav_button(ui: &mut egui::Ui, icon: NavIcon, enabled: bool, tooltip: &str) ->
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
     let painter = ui.painter().clone();
     let bg = if !enabled {
-        SURFACE
+        c_surface()
     } else if response.hovered() {
-        HOVER
+        c_hover()
     } else {
-        SURFACE
+        c_surface()
     };
     painter.rect_filled(rect, 9.0, bg);
     painter.rect_stroke(
         rect,
         9.0,
-        egui::Stroke::new(1.0_f32, BORDER),
+        egui::Stroke::new(1.0_f32, c_border()),
         egui::StrokeKind::Inside,
     );
-    let color = if enabled { TEXT } else { FAINT };
+    let color = if enabled { c_text() } else { c_faint() };
     let stroke = egui::Stroke::new(2.0_f32, color);
     let c = rect.center();
     match icon {
@@ -3136,14 +3726,14 @@ fn place_row(ui: &mut egui::Ui, label: &str, path: &Path, is_current: bool) -> e
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
     let painter = ui.painter().clone();
     if is_current {
-        painter.rect_filled(rect, 9.0, SELECTED_BG);
+        painter.rect_filled(rect, 9.0, c_selected_bg());
         let bar = Rect::from_min_max(
             Pos2::new(rect.left(), rect.top() + 7.0),
             Pos2::new(rect.left() + 3.0, rect.bottom() - 7.0),
         );
-        painter.rect_filled(bar, 2.0, ACCENT);
+        painter.rect_filled(bar, 2.0, c_accent());
     } else if response.hovered() {
-        painter.rect_filled(rect, 9.0, HOVER);
+        painter.rect_filled(rect, 9.0, c_hover());
     }
     let entry = Entry::folder(path.to_path_buf());
     let icon_rect = Rect::from_min_size(
@@ -3156,7 +3746,7 @@ fn place_row(ui: &mut egui::Ui, label: &str, path: &Path, is_current: bool) -> e
         egui::Align2::LEFT_CENTER,
         label,
         FontId::proportional(14.0),
-        if is_current { Color32::WHITE } else { TEXT },
+        if is_current { Color32::WHITE } else { c_text() },
     );
     response
 }
@@ -4256,6 +4846,174 @@ mod interaction_tests {
         wait_loaded(&mut app, &ctx, &mut time);
         assert_eq!(app.tabs.len(), 1, "ctrl+w fecha");
         assert!(app.current.ends_with("outra"), "ficou na aba restante");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn busca_recursiva_e_tema() {
+        let base = std::env::temp_dir().join(format!(
+            "explora-busca-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(base.join("sub/interna")).unwrap();
+        fs::write(base.join("alvo-raiz.txt"), "a").unwrap();
+        fs::write(base.join("sub/alvo-meio.txt"), "b").unwrap();
+        fs::write(base.join("sub/interna/alvo-fundo.txt"), "c").unwrap();
+        fs::write(base.join("outro.txt"), "d").unwrap();
+        let ctx = egui::Context::default();
+        crate::setup_style(&ctx);
+        let mut app = Explora::new(Some(base.clone()));
+        let mut time = 0.0;
+        wait_loaded(&mut app, &ctx, &mut time);
+        app.search = "alvo".to_owned();
+        frame(&mut app, &ctx, time, vec![]);
+        assert_eq!(app.visible_entries().len(), 1, "sem subpastas so a raiz");
+        app.recursive_search = true;
+        wait_until(
+            &mut app,
+            &ctx,
+            &mut time,
+            |a| a.search_results.as_ref().map(|r| r.len()) == Some(3),
+            "busca recursiva encontra 3",
+        );
+        assert_eq!(app.visible_entries().len(), 3);
+        // Tema claro liga e persiste nas preferencias
+        app.light_theme = true;
+        apply_theme(&ctx, true);
+        assert!(LIGHT_THEME.load(std::sync::atomic::Ordering::Relaxed));
+        frame(&mut app, &ctx, time, vec![]);
+        apply_theme(&ctx, false);
+        app.light_theme = false;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compactar_e_descompactar() {
+        let base = std::env::temp_dir().join(format!(
+            "explora-zip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(base.join("pasta")).unwrap();
+        fs::write(base.join("pasta/a.txt"), "conteudo-a").unwrap();
+        fs::write(base.join("b.txt"), "conteudo-b").unwrap();
+        let ctx = egui::Context::default();
+        crate::setup_style(&ctx);
+        let mut app = Explora::new(Some(base.clone()));
+        let mut time = 0.0;
+        wait_loaded(&mut app, &ctx, &mut time);
+        app.compress(vec![base.join("pasta"), base.join("b.txt")], false);
+        wait_until(&mut app, &ctx, &mut time, |a| a.archive_rx.is_none() && !a.loading, "zip pronto");
+        assert!(base.join("arquivos.zip").exists(), "zip criado: {}", app.status);
+        app.compress(vec![base.join("b.txt")], true);
+        wait_until(&mut app, &ctx, &mut time, |a| a.archive_rx.is_none() && !a.loading, "tar pronto");
+        assert!(base.join("b.tar.gz").exists(), "tar.gz criado");
+        // Apaga originais e descompacta o zip
+        fs::remove_dir_all(base.join("pasta")).unwrap();
+        fs::remove_file(base.join("b.txt")).unwrap();
+        app.extract_archive(base.join("arquivos.zip"));
+        wait_until(&mut app, &ctx, &mut time, |a| a.archive_rx.is_none() && !a.loading, "extraido");
+        assert_eq!(fs::read_to_string(base.join("pasta/a.txt")).unwrap(), "conteudo-a");
+        assert_eq!(fs::read_to_string(base.join("b.txt")).unwrap(), "conteudo-b");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn desfazer_renomear_e_mover() {
+        let base = std::env::temp_dir().join(format!(
+            "explora-undo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(base.join("destino")).unwrap();
+        fs::write(base.join("a.txt"), "a").unwrap();
+        let ctx = egui::Context::default();
+        crate::setup_style(&ctx);
+        let mut app = Explora::new(Some(base.clone()));
+        let mut time = 0.0;
+        wait_loaded(&mut app, &ctx, &mut time);
+        // Renomear via dialogo e desfazer
+        app.open_dialog(Dialog::Rename(base.join("a.txt")), "b.txt");
+        app.confirm_dialog();
+        wait_loaded(&mut app, &ctx, &mut time);
+        assert!(base.join("b.txt").exists());
+        key(&mut app, &ctx, &mut time, egui::Key::Z, true);
+        wait_loaded(&mut app, &ctx, &mut time);
+        assert!(base.join("a.txt").exists(), "desfez renomear");
+        // Mover via transfer e desfazer
+        assert!(app.transfer(&[base.join("a.txt")], &base.join("destino"), true));
+        wait_loaded(&mut app, &ctx, &mut time);
+        assert!(base.join("destino/a.txt").exists());
+        key(&mut app, &ctx, &mut time, egui::Key::Z, true);
+        wait_loaded(&mut app, &ctx, &mut time);
+        assert!(base.join("a.txt").exists(), "desfez mover");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn permissoes_editaveis() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "explora-perm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let file = base.join("script.sh");
+        fs::write(&file, "#!/bin/sh\n").unwrap();
+        super::set_permissions(&file, 0o755).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755);
+        super::set_permissions(&file, 0o600).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn painel_duplo_arrastar() {
+        let base = std::env::temp_dir().join(format!(
+            "explora-dual-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(base.join("esquerda")).unwrap();
+        fs::create_dir_all(base.join("direita")).unwrap();
+        fs::write(base.join("esquerda/a.txt"), "a").unwrap();
+        let ctx = egui::Context::default();
+        crate::setup_style(&ctx);
+        let mut app = Explora::new(Some(base.join("esquerda")));
+        app.view = ViewMode::List;
+        app.sort_by = SortBy::Name;
+        app.ascending = true;
+        let mut time = 0.0;
+        wait_loaded(&mut app, &ctx, &mut time);
+        key(&mut app, &ctx, &mut time, egui::Key::F3, false);
+        assert!(app.dual_pane, "f3 abre painel duplo");
+        app.pane2_current = base.join("direita");
+        app.reload_pane2();
+        frame(&mut app, &ctx, time, vec![]);
+        // Arrasta a.txt da lista principal para o painel direito
+        drag(&mut app, &ctx, &mut time, Pos2::new(420.0, 216.0), Pos2::new(1000.0, 320.0));
+        wait_until(&mut app, &ctx, &mut time, |a| !a.loading, "recarregar apos arrastar");
+        assert!(base.join("direita/a.txt").exists(), "moveu para o outro painel");
+        assert!(!base.join("esquerda/a.txt").exists());
+        key(&mut app, &ctx, &mut time, egui::Key::F3, false);
+        assert!(!app.dual_pane, "f3 fecha");
         let _ = fs::remove_dir_all(&base);
     }
 

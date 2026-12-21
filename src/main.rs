@@ -3,6 +3,7 @@
 //! Uso: `explora [pasta-ou-arquivo]`
 
 mod app;
+mod archive;
 mod font_data;
 mod icon_data;
 mod fs_ops;
@@ -113,50 +114,7 @@ fn main() -> eframe::Result<()> {
 }
 
 fn setup_style(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = Color32::from_rgb(21, 25, 34);
-    visuals.window_fill = Color32::from_rgb(24, 29, 39);
-    visuals.extreme_bg_color = Color32::from_rgb(13, 16, 22);
-    visuals.faint_bg_color = Color32::from_rgb(28, 33, 44);
-    visuals.code_bg_color = Color32::from_rgb(16, 19, 25);
-    visuals.selection.bg_fill = Color32::from_rgb(29, 58, 95);
-    visuals.selection.stroke.color = Color32::WHITE;
-    visuals.hyperlink_color = Color32::from_rgb(120, 185, 255);
-    visuals.window_corner_radius = egui::CornerRadius::same(12);
-    visuals.menu_corner_radius = egui::CornerRadius::same(10);
-    visuals.window_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(42, 49, 63));
-
-    let text = Color32::from_rgb(232, 238, 246);
-    let border = Color32::from_rgb(42, 49, 63);
-    let radius = egui::CornerRadius::same(9);
-    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(21, 25, 34);
-    visuals.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(21, 25, 34);
-    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, border);
-    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, text);
-    visuals.widgets.noninteractive.corner_radius = radius;
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(31, 37, 50);
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(28, 33, 44);
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border);
-    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, text);
-    visuals.widgets.inactive.corner_radius = radius;
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(41, 49, 66);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(36, 43, 57);
-    visuals.widgets.hovered.bg_stroke =
-        egui::Stroke::new(1.0_f32, Color32::from_rgb(77, 163, 255));
-    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = radius;
-    visuals.widgets.active.bg_fill = Color32::from_rgb(29, 58, 95);
-    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(29, 58, 95);
-    visuals.widgets.active.bg_stroke =
-        egui::Stroke::new(1.0_f32, Color32::from_rgb(77, 163, 255));
-    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.active.corner_radius = radius;
-    visuals.widgets.open.bg_fill = Color32::from_rgb(36, 43, 57);
-    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(36, 43, 57);
-    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, border);
-    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, text);
-    visuals.widgets.open.corner_radius = radius;
-    ctx.set_visuals(visuals);
+    app::apply_theme(ctx, false);
 
     // So a fonte que a interface usa (antes vinham 4 embutidas).
     let mut fonts = egui::FontDefinitions::empty();
