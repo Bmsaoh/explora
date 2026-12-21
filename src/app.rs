@@ -2309,7 +2309,8 @@ fn compute_places() -> Vec<(String, PathBuf)> {
     let mut places = vec![("Pasta pessoal".to_owned(), home.clone())];
     // Primeiro o padrao freedesktop (funciona em qualquer distro,
     // ambiente e idioma); nomes conhecidos como reserva.
-    let xdg = fs_ops::xdg_user_dirs(&home);
+    let config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let xdg = fs_ops::xdg_user_dirs(&home, config_home.as_deref());
     let known: [(&str, &str, &[&str]); 6] = [
         ("Área de trabalho", "XDG_DESKTOP_DIR", &["Área de trabalho", "Desktop"]),
         ("Documentos", "XDG_DOCUMENTS_DIR", &["Documentos", "Documents"]),

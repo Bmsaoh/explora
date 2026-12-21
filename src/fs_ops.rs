@@ -255,10 +255,13 @@ pub fn home_dir() -> PathBuf {
 /// le ~/.config/user-dirs.dirs, que cada distro/ambiente gera no idioma
 /// do usuario (Documentos, Documents, Dokumente...). Sem isso, um
 /// sistema em outro idioma mostraria a barra lateral vazia.
-pub fn xdg_user_dirs(home: &Path) -> std::collections::HashMap<String, PathBuf> {
+pub fn xdg_user_dirs(
+    home: &Path,
+    config_home: Option<&Path>,
+) -> std::collections::HashMap<String, PathBuf> {
     let mut dirs = std::collections::HashMap::new();
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
+    let config = config_home
+        .map(Path::to_path_buf)
         .unwrap_or_else(|| home.join(".config"));
     let Ok(text) = std::fs::read_to_string(config.join("user-dirs.dirs")) else {
         return dirs;
@@ -507,9 +510,7 @@ mod tests {
             "# comentario\nXDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\nXDG_PICTURES_DIR=\"$HOME/Imagens\"\n",
         )
         .unwrap();
-        std::env::set_var("XDG_CONFIG_HOME", &config);
-        let dirs = xdg_user_dirs(&home);
-        std::env::remove_var("XDG_CONFIG_HOME");
+        let dirs = xdg_user_dirs(&home, Some(&config));
         assert_eq!(dirs["XDG_DOCUMENTS_DIR"], home.join("Dokumente"));
         assert_eq!(dirs["XDG_PICTURES_DIR"], home.join("Imagens"));
         let _ = std::fs::remove_dir_all(&home);
