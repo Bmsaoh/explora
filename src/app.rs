@@ -254,6 +254,9 @@ pub struct Explora {
     pane2_current: PathBuf,
     pane2_entries: Vec<Rc<Entry>>,
     pane2_selected: Option<PathBuf>,
+    open_with_search: String,
+    open_with_cmd: String,
+    all_apps_cache: Option<Vec<fs_ops::DesktopApp>>,
     theme_applied: bool,
     // Carregamento assíncrono da pasta (interface nunca trava esperando o disco)
     loading: bool,
@@ -359,6 +362,9 @@ impl Explora {
             pane2_current: fs_ops::home_dir(),
             pane2_entries: Vec::new(),
             pane2_selected: None,
+            open_with_search: String::new(),
+            open_with_cmd: String::new(),
+            all_apps_cache: None,
             loading: false,
             load_generation: 0,
             load_rx: None,
@@ -1473,6 +1479,8 @@ impl Explora {
                 self.open_with(&path, &exec, &name);
             }
             Action::OpenWithCustom(path) => {
+                self.open_with_search.clear();
+                self.open_with_cmd.clear();
                 self.dialog = Dialog::OpenWith(path);
                 self.dialog_input = String::new();
                 self.dialog_focus_pending = true;
@@ -2888,6 +2896,160 @@ impl Explora {
 
     }
 
+
+    fn open_with_dialog(&mut self, ctx: &egui::Context, path: &Path) {
+        if self.all_apps_cache.is_none() {
+            let dirs = self
+                .applications_dirs
+                .clone()
+                .unwrap_or_else(fs_ops::applications_dirs);
+            self.all_apps_cache = Some(fs_ops::all_apps(&dirs));
+        }
+        let entry = Entry {
+            path: path.to_path_buf(),
+            name_lower: String::new(),
+            is_dir: false,
+            is_symlink: false,
+            size: 0,
+            modified: None,
+        };
+        let recommended = self.apps_for(&entry);
+        let all = self.all_apps_cache.clone().unwrap_or_default();
+        let needle = self.open_with_search.trim().to_lowercase();
+        let matches = |app: &fs_ops::DesktopApp| {
+            needle.is_empty() || app.name.to_lowercase().contains(&needle)
+        };
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        let mut chosen: Option<fs_ops::DesktopApp> = None;
+        let mut custom = false;
+        let mut cancelled = false;
+        let mut search = self.open_with_search.clone();
+        let mut cmd = self.open_with_cmd.clone();
+        let focus_pending = self.dialog_focus_pending;
+
+        egui::Window::new("Abrir com outro programa")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width(440.0);
+                ui.label(
+                    RichText::new(format!("Escolha um programa para abrir {file_name}"))
+                        .color(c_muted()),
+                );
+                ui.add_space(6.0);
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut search)
+                        .id(Id::new("open_with_search"))
+                        .desired_width(440.0)
+                        .margin(egui::Margin::symmetric(10, 8))
+                        .hint_text("Buscar programa..."),
+                );
+                if focus_pending {
+                    response.request_focus();
+                }
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("open-with-apps")
+                    .max_height(320.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let rec: Vec<_> =
+                            recommended.iter().filter(|a| matches(a)).collect();
+                        if !rec.is_empty() {
+                            ui.label(
+                                RichText::new("RECOMENDADOS")
+                                    .small()
+                                    .strong()
+                                    .color(c_faint()),
+                            );
+                            for app in &rec {
+                                if app_row(ui, app) {
+                                    chosen = Some((*app).clone());
+                                }
+                            }
+                            ui.add_space(6.0);
+                        }
+                        ui.label(
+                            RichText::new("TODOS OS PROGRAMAS")
+                                .small()
+                                .strong()
+                                .color(c_faint()),
+                        );
+                        let mut shown = 0;
+                        for app in all.iter().filter(|a| matches(a)) {
+                            if rec.iter().any(|r| r.name == app.name) {
+                                continue;
+                            }
+                            if app_row(ui, app) {
+                                chosen = Some(app.clone());
+                            }
+                            shown += 1;
+                        }
+                        if shown == 0 && rec.is_empty() {
+                            ui.label(
+                                RichText::new("Nenhum programa encontrado.")
+                                    .color(c_muted()),
+                            );
+                        }
+                    });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("COMANDO PERSONALIZADO")
+                        .small()
+                        .strong()
+                        .color(c_faint()),
+                );
+                ui.horizontal(|ui| {
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut cmd)
+                            .id(Id::new("open_with_cmd"))
+                            .desired_width(330.0)
+                            .margin(egui::Margin::symmetric(10, 8))
+                            .hint_text("ex.: gimp, code, mpv"),
+                    );
+                    if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        custom = true;
+                    }
+                    if ui
+                        .add_enabled(!cmd.trim().is_empty(), egui::Button::new("Abrir"))
+                        .clicked()
+                    {
+                        custom = true;
+                    }
+                });
+                ui.add_space(8.0);
+                if ui.button("Cancelar").clicked() {
+                    cancelled = true;
+                }
+                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    cancelled = true;
+                }
+            });
+
+        self.open_with_search = search;
+        self.open_with_cmd = cmd;
+        self.dialog_focus_pending = false;
+        if let Some(app) = chosen {
+            self.dialog = Dialog::None;
+            self.open_with(path, &app.exec, &app.name);
+        } else if custom {
+            let name = self.open_with_cmd.trim().to_owned();
+            if !name.is_empty() {
+                self.dialog = Dialog::None;
+                self.open_with(path, &name, &name);
+            }
+        } else if cancelled {
+            self.dialog = Dialog::None;
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         if let Some(error) = self.error.clone() {
             let mut close = false;
@@ -2906,6 +3068,11 @@ impl Explora {
             if close {
                 self.error = None;
             }
+            return;
+        }
+
+        if let Dialog::OpenWith(path) = self.dialog.clone() {
+            self.open_with_dialog(ctx, &path);
             return;
         }
 
@@ -3558,6 +3725,29 @@ fn compute_places() -> Vec<(String, PathBuf)> {
 fn set_permissions(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+fn app_row(ui: &mut egui::Ui, app: &fs_ops::DesktopApp) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, 8.0, c_hover());
+    }
+    let icon_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 8.0, rect.center().y - 11.0),
+        Vec2::splat(22.0),
+    );
+    let ghost = Entry::folder(PathBuf::new());
+    icon::draw_in(painter, icon_rect, &ghost);
+    painter.text(
+        Pos2::new(rect.left() + 40.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        truncate(&app.name, 44),
+        FontId::proportional(14.0),
+        c_text(),
+    );
+    response.clicked()
 }
 
 fn truncate(text: &str, max: usize) -> String {
@@ -4590,6 +4780,8 @@ mod interaction_tests {
         );
         time += 0.05;
         frame(&mut app, &ctx, time, vec![]);
+        // clica no campo de comando personalizado (parte inferior do dialogo)
+        click(&mut app, &ctx, &mut time, Pos2::new(520.0, 612.0), egui::PointerButton::Primary);
         time += 0.05;
         frame(&mut app, &ctx, time, vec![egui::Event::Text(editor.clone())]);
         key(&mut app, &ctx, &mut time, egui::Key::Enter, false);

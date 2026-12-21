@@ -744,6 +744,71 @@ pub fn apps_for_file(path: &Path, dirs: &[PathBuf]) -> Vec<DesktopApp> {
     apps
 }
 
+/// Todos os programas instalados (para o "Outro programa...").
+pub fn all_apps(dirs: &[PathBuf]) -> Vec<DesktopApp> {
+    let mut apps: Vec<DesktopApp> = Vec::new();
+    for dir in dirs {
+        let Ok(read) = fs::read_dir(dir) else { continue };
+        for entry in read.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&p) else {
+                continue;
+            };
+            // Mime coringa: parse_desktop aceita se o app declara qualquer tipo;
+            // para listar todos, tentamos com um tipo comum e, se falhar,
+            // lemos nome/exec direto.
+            let app = parse_desktop(&content, "application/octet-stream")
+                .or_else(|| parse_desktop_any(&content));
+            if let Some(mut app) = app {
+                app.id = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if !apps.iter().any(|a| a.name == app.name) {
+                    apps.push(app);
+                }
+            }
+        }
+    }
+    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps
+}
+
+fn parse_desktop_any(content: &str) -> Option<DesktopApp> {
+    let mut in_entry = false;
+    let (mut name, mut exec, mut no_display, mut is_app) = (None, None, false, false);
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            match key.trim() {
+                "Name" if name.is_none() => name = Some(value.trim().to_owned()),
+                "Exec" => exec = Some(value.trim().to_owned()),
+                "NoDisplay" => no_display = value.trim() == "true",
+                "Type" => is_app = value.trim() == "Application",
+                _ => {}
+            }
+        }
+    }
+    if no_display || !is_app {
+        return None;
+    }
+    Some(DesktopApp {
+        name: name?,
+        exec: exec?,
+        id: String::new(),
+    })
+}
+
 /// Quebra a linha Exec de um .desktop em programa + argumentos,
 /// trocando %f/%F/%u/%U pelo caminho do arquivo.
 pub fn split_exec(exec: &str, path: &Path) -> Vec<String> {
