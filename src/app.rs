@@ -2977,6 +2977,40 @@ impl Explora {
         });
     }
 
+
+fn render_svg_icon(
+    ctx: &egui::Context,
+    icon_name: &str,
+    path: &Path,
+) -> Option<egui::TextureHandle> {
+    let data = fs::read(path).ok()?;
+    let tree = resvg::usvg::Tree::from_data(&data, &resvg::usvg::Options::default()).ok()?;
+    let size = tree.size();
+    let scale = 64.0 / size.width().max(size.height()).max(1.0);
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(64, 64)?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    // tiny-skia usa alfa pré-multiplicado; egui espera sem pré-multiplicar.
+    let mut rgba = pixmap.data().to_vec();
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a > 0 && a < 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * 255) / a).min(255) as u8;
+            }
+        }
+    }
+    let color = egui::ColorImage::from_rgba_unmultiplied([64, 64], &rgba);
+    Some(ctx.load_texture(
+        format!("app-icon-{icon_name}"),
+        color,
+        egui::TextureOptions::LINEAR,
+    ))
+}
+
     fn app_icon_texture(
         &mut self,
         ctx: &egui::Context,
@@ -2984,6 +3018,9 @@ impl Explora {
     ) -> Option<egui::TextureId> {
         if !self.app_icons.contains_key(&app.icon) {
             let texture = fs_ops::find_app_icon(&app.icon).and_then(|path| {
+                if path.extension().is_some_and(|e| e == "svg") {
+                    return Self::render_svg_icon(ctx, &app.icon, &path);
+                }
                 let img = image::open(&path).ok()?.to_rgba8();
                 let (w, h) = img.dimensions();
                 if w == 0 || h == 0 || w > 512 || h > 512 {
@@ -4752,6 +4789,16 @@ mod interaction_tests {
         frame(&mut app, &ctx, time, vec![]);
         assert!(matches!(app.dialog, Dialog::None), "Escape fecha diálogo");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn icone_svg_renderiza() {
+        let dir = temp_base("svg");
+        let svg = dir.join("app.svg");
+        fs::write(&svg, r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="4" y="4" width="56" height="56" rx="12" fill="#e11d48"/></svg>"#).unwrap();
+        let ctx = egui::Context::default();
+        assert!(Explora::render_svg_icon(&ctx, "app", &svg).is_some());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -826,7 +826,7 @@ pub fn find_app_icon(icon: &str) -> Option<PathBuf> {
     }
     let direct = Path::new(icon);
     if direct.is_absolute() {
-        return if direct.exists() && icon.ends_with(".png") {
+        return if direct.exists() && (icon.ends_with(".png") || icon.ends_with(".svg")) {
             Some(direct.to_path_buf())
         } else {
             None
@@ -866,6 +866,20 @@ pub fn find_app_icon(icon: &str) -> Option<PathBuf> {
                 .join(format!("{icon}.png"));
             if candidate.exists() {
                 return Some(candidate);
+            }
+        }
+    }
+    // SVG: estrutura do Breeze/Papirus/Adwaita (apps/<tamanho>, scalable/apps)
+    for base in &bases {
+        for theme in ["breeze", "breeze-dark", "Papirus", "Adwaita", "hicolor", "Yaru"] {
+            for sub in [
+                "apps/64", "apps/48", "apps/32", "scalable/apps", "64x64/apps",
+                "48x48/apps", "apps/scalable",
+            ] {
+                let candidate = base.join(theme).join(sub).join(format!("{icon}.svg"));
+                if candidate.exists() {
+                    return Some(candidate);
+                }
             }
         }
     }
