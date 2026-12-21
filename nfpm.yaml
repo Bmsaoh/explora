@@ -1,0 +1,86 @@
+# Pacotes nativos para as principais familias de distro, gerados com nfpm:
+#   .deb  -> Debian, Ubuntu, Mint, Pop!_OS...
+#   .rpm  -> Fedora, openSUSE, RHEL...
+#   .pkg.tar.zst -> Arch, Manjaro, EndeavourOS...
+name: explora
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${VERSION}
+section: utils
+priority: optional
+maintainer: Bmsao <Bmsaoh@users.noreply.github.com>
+description: |
+  Explora - explorador de arquivos grafico, leve e rapido, em Rust.
+  Sem GTK nem Qt: roda em KDE Plasma, GNOME, Xfce, Cinnamon, MATE, LXQt
+  e outros ambientes, em Wayland e X11. Lista e grade virtualizadas,
+  busca, favoritos, lixeira freedesktop, "Abrir com..." e terminal aqui.
+vendor: Explora
+homepage: https://github.com/Bmsaoh/explora
+license: MIT
+contents:
+  - src: target/release/explora
+    dst: /usr/bin/explora
+    file_info:
+      mode: 0755
+  - src: assets/explora.desktop
+    dst: /usr/share/applications/explora.desktop
+    file_info:
+      mode: 0644
+  - src: assets/explora.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/explora.svg
+    file_info:
+      mode: 0644
+  - src: assets/icons/16.png
+    dst: /usr/share/icons/hicolor/16x16/apps/explora.png
+    file_info:
+      mode: 0644
+  - src: assets/icons/32.png
+    dst: /usr/share/icons/hicolor/32x32/apps/explora.png
+    file_info:
+      mode: 0644
+  - src: assets/icons/48.png
+    dst: /usr/share/icons/hicolor/48x48/apps/explora.png
+    file_info:
+      mode: 0644
+  - src: assets/icons/64.png
+    dst: /usr/share/icons/hicolor/64x64/apps/explora.png
+    file_info:
+      mode: 0644
+  - src: assets/icons/128.png
+    dst: /usr/share/icons/hicolor/128x128/apps/explora.png
+    file_info:
+      mode: 0644
+  - src: assets/icons/256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/explora.png
+    file_info:
+      mode: 0644
+  - src: assets/icons/512.png
+    dst: /usr/share/icons/hicolor/512x512/apps/explora.png
+    file_info:
+      mode: 0644
+  - src: LICENSE
+    dst: /usr/share/licenses/explora/LICENSE
+    file_info:
+      mode: 0644
+overrides:
+  deb:
+    depends:
+      - libgl1
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libx11-6
+      - libwayland-client0
+  rpm:
+    depends:
+      - mesa-libGL
+      - libxkbcommon
+      - libxkbcommon-x11
+      - libX11
+      - libwayland-client
+  archlinux:
+    depends:
+      - libglvnd
+      - libxkbcommon
+      - libxkbcommon-x11
+      - libx11
+      - wayland

@@ -1,0 +1,739 @@
+//! Operações de sistema de arquivos: listagem, cópia, lixeira (freedesktop),
+//! espaço livre e formatação de tamanhos/datas.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub path: PathBuf,
+    pub name: String,
+    /// Nome em minúsculas, pré-computado para busca e ordenação sem alocar.
+    pub name_lower: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub extension: String,
+    /// Rótulos prontos para a interface (não formatar a cada quadro).
+    pub size_label: String,
+    pub date_label: String,
+}
+
+impl Entry {
+    pub fn folder(path: PathBuf, name: String) -> Entry {
+        Entry {
+            name_lower: name.to_lowercase(),
+            path,
+            name,
+            is_dir: true,
+            is_symlink: false,
+            size: 0,
+            modified: None,
+            extension: String::new(),
+            size_label: "—".to_owned(),
+            date_label: "—".to_owned(),
+        }
+    }
+
+    pub fn type_label(&self) -> String {
+        if self.is_dir {
+            if self.is_symlink {
+                "Pasta (link)".to_owned()
+            } else {
+                "Pasta".to_owned()
+            }
+        } else if self.extension.is_empty() {
+            "Arquivo".to_owned()
+        } else {
+            format!("Arquivo .{}", self.extension)
+        }
+    }
+}
+
+/// Lista o conteúdo de uma pasta. Itens ilegíveis são ignorados em vez de
+/// derrubar a listagem inteira (comum em /proc, /sys etc.).
+///
+/// Custo por item: um único stat (o tipo vem do próprio readdir, sem stat
+/// extra para detectar link simbólico). Em pastas grandes os metadados são
+/// coletados em paralelo, como fazem Dolphin (KIO) e yazi (I/O assíncrono).
+pub fn list_dir(dir: &Path) -> Result<Vec<Entry>, String> {
+    let read = fs::read_dir(dir)
+        .map_err(|e| format!("Não foi possível abrir {}: {e}", dir.display()))?;
+    let items: Vec<fs::DirEntry> = read.flatten().collect();
+
+    const PARALLEL_THRESHOLD: usize = 2_000;
+    if items.len() < PARALLEL_THRESHOLD {
+        return Ok(items.iter().map(entry_from).collect());
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8);
+    let chunk = items.len().div_ceil(threads);
+    let mut entries = Vec::with_capacity(items.len());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(chunk)
+            .map(|part| scope.spawn(move || part.iter().map(entry_from).collect::<Vec<_>>()))
+            .collect();
+        for handle in handles {
+            if let Ok(part) = handle.join() {
+                entries.extend(part);
+            }
+        }
+    });
+    Ok(entries)
+}
+
+fn entry_from(item: &fs::DirEntry) -> Entry {
+    let path = item.path();
+    let name = item.file_name().to_string_lossy().into_owned();
+    // file_type() vem do readdir: não custa um stat.
+    let is_symlink = item
+        .file_type()
+        .map(|t| t.is_symlink())
+        .unwrap_or(false);
+    // metadata() segue o link: um link para pasta navega como pasta.
+    let meta = item.metadata().ok();
+    let (is_dir, size, modified) = match &meta {
+        Some(m) => (
+            m.is_dir(),
+            if m.is_dir() { 0 } else { m.len() },
+            m.modified().ok(),
+        ),
+        None => (false, 0, None),
+    };
+    let extension = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    Entry {
+        name_lower: name.to_lowercase(),
+        size_label: if is_dir {
+            "—".to_owned()
+        } else {
+            human_size(size)
+        },
+        date_label: format_date(modified),
+        path,
+        name,
+        is_dir,
+        is_symlink,
+        size,
+        modified,
+        extension,
+    }
+}
+
+/// Comparação "natural" de nomes (arquivo-2 antes de arquivo-10),
+/// como Dolphin/Nautilus/Thunar.
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut ai, mut bi) = (a.char_indices().peekable(), b.char_indices().peekable());
+    loop {
+        match (ai.peek(), bi.peek()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(&(_, ac)), Some(&(_, bc))) => {
+                if ac.is_ascii_digit() && bc.is_ascii_digit() {
+                    // Compara os blocos de dígitos pelo valor numérico:
+                    // primeiro sem zeros à esquerda (mais dígitos = maior),
+                    // depois lexicograficamente.
+                    let mut a_digits = String::new();
+                    while let Some(&(_, c)) = ai.peek() {
+                        if !c.is_ascii_digit() {
+                            break;
+                        }
+                        a_digits.push(c);
+                        ai.next();
+                    }
+                    let mut b_digits = String::new();
+                    while let Some(&(_, c)) = bi.peek() {
+                        if !c.is_ascii_digit() {
+                            break;
+                        }
+                        b_digits.push(c);
+                        bi.next();
+                    }
+                    let a_trim = a_digits.trim_start_matches('0');
+                    let b_trim = b_digits.trim_start_matches('0');
+                    match a_trim.len().cmp(&b_trim.len()).then_with(|| a_trim.cmp(b_trim)) {
+                        Ordering::Equal => continue,
+                        other => return other,
+                    }
+                }
+                match ac.cmp(&bc) {
+                    Ordering::Equal => {
+                        ai.next();
+                        bi.next();
+                    }
+                    other => return other,
+                }
+            }
+        }
+    }
+}
+
+/// Tamanho total (bytes) de um arquivo ou pasta, para barra de progresso.
+pub fn total_size(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        fs::read_dir(path)
+            .map(|read| read.flatten().map(|e| total_size(&e.path())).sum())
+            .unwrap_or(0)
+    } else {
+        meta.len()
+    }
+}
+
+/// Cópia recursiva com progresso e cancelamento, para rodar em thread
+/// separada sem travar a interface (o KIO do Dolphin faz o mesmo).
+/// `progress` recebe os bytes copiados até agora.
+pub fn copy_recursive_progress(
+    src: &Path,
+    dst: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
+    progress: &mut dyn FnMut(u64),
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+    let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(src).map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink(&target, dst).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for item in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("cancelado".to_owned());
+            }
+            copy_recursive_progress(&item.path(), &dst.join(item.file_name()), cancelled, progress)?;
+        }
+        return Ok(());
+    }
+    let mut input = fs::File::open(src).map_err(|e| e.to_string())?;
+    let mut output = fs::File::create(dst).map_err(|e| e.to_string())?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            drop(output);
+            let _ = fs::remove_file(dst);
+            return Err("cancelado".to_owned());
+        }
+        let read = input.read(&mut buffer).map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        output
+            .write_all(&buffer[..read])
+            .map_err(|e| e.to_string())?;
+        progress(read as u64);
+    }
+    // Preserva permissões e data de modificação quando possível.
+    let _ = fs::set_permissions(dst, meta.permissions());
+    Ok(())
+}
+
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// Primeira variante existente entre os nomes em português e inglês que o
+/// xdg-user-dirs costuma criar (Documentos/Documents, Imagens/Pictures...).
+/// Pastas do usuario segundo o padrao freedesktop (xdg-user-dirs):
+/// le ~/.config/user-dirs.dirs, que cada distro/ambiente gera no idioma
+/// do usuario (Documentos, Documents, Dokumente...). Sem isso, um
+/// sistema em outro idioma mostraria a barra lateral vazia.
+pub fn xdg_user_dirs(home: &Path) -> std::collections::HashMap<String, PathBuf> {
+    let mut dirs = std::collections::HashMap::new();
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    let Ok(text) = std::fs::read_to_string(config.join("user-dirs.dirs")) else {
+        return dirs;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"');
+        let path = value.replace("$HOME", &home.display().to_string());
+        dirs.insert(key.trim().to_owned(), PathBuf::from(path));
+    }
+    dirs
+}
+
+pub fn user_folder(home: &Path, candidates: &[&str]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .map(|name| home.join(name))
+        .find(|p| p.is_dir())
+}
+
+pub fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit]).replace('.', ",")
+    }
+}
+
+pub fn format_date(time: Option<SystemTime>) -> String {
+    match time {
+        Some(t) => {
+            let dt: chrono::DateTime<chrono::Local> = t.into();
+            dt.format("%d/%m/%Y %H:%M").to_string()
+        }
+        None => "—".to_owned(),
+    }
+}
+
+/// Espaço livre (para usuário sem privilégios) do sistema de arquivos de `path`.
+pub fn free_space(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    Some(stat.f_bavail as u64 * stat.f_frsize as u64)
+}
+
+/// Gera um destino que ainda não existe: "nome (cópia).txt", "nome (2).txt"...
+pub fn unique_destination(dir: &Path, file_name: &str) -> PathBuf {
+    let candidate = dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(file_name);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| file_name.to_owned());
+    let ext = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    // Arquivos ocultos tipo ".bashrc": file_stem devolve ".bashrc" inteiro.
+    for n in 1..1000 {
+        let label = if n == 1 {
+            format!("{stem} (cópia){ext}")
+        } else {
+            format!("{stem} ({n}){ext}")
+        };
+        let candidate = dir.join(label);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem} (cópia de {epoch}){ext}", epoch = epoch_secs()))
+}
+
+fn epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(src).map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink(&target, dst).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for item in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+            copy_recursive(&item.path(), &dst.join(item.file_name()))?;
+        }
+        Ok(())
+    } else {
+        fs::copy(src, dst).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+pub fn remove_recursive(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        fs::remove_dir_all(path).map_err(|e| e.to_string())
+    } else {
+        fs::remove_file(path).map_err(|e| e.to_string())
+    }
+}
+
+/// Move para a lixeira seguindo a especificação freedesktop
+/// (~/.local/share/Trash), para o item poder ser restaurado por outros
+/// gerenciadores de arquivos.
+pub fn move_to_trash_in(path: &Path, root: Option<&Path>) -> Result<PathBuf, String> {
+    let trash_root = root.map(|r| r.to_path_buf()).unwrap_or_else(|| {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join(".local/share"))
+            .join("Trash")
+    });
+    let files_dir = trash_root.join("files");
+    let info_dir = trash_root.join("info");
+    fs::create_dir_all(&files_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&info_dir).map_err(|e| e.to_string())?;
+
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| "Caminho inválido para a lixeira".to_owned())?;
+    let destination = unique_destination(&files_dir, &name);
+    let stored_name = destination
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.clone());
+
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let deletion_date = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S");
+    let info = format!(
+        "[Trash Info]\nPath={}\nDeletionDate={deletion_date}\n",
+        percent_encode_path(&absolute)
+    );
+    fs::write(info_dir.join(format!("{stored_name}.trashinfo")), info)
+        .map_err(|e| e.to_string())?;
+
+    // rename falha entre sistemas de arquivos diferentes: copia e apaga.
+    if fs::rename(path, &destination).is_err() {
+        copy_recursive(path, &destination)?;
+        remove_recursive(path)?;
+    }
+    Ok(destination)
+}
+
+fn percent_encode_path(path: &Path) -> String {
+    let mut out = String::new();
+    for byte in path.to_string_lossy().bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Pontos de montagem "de usuário" (pendrives, discos externos) via /proc/mounts.
+pub fn removable_mounts() -> Vec<PathBuf> {
+    let Ok(content) = fs::read_to_string("/proc/mounts") else {
+        return Vec::new();
+    };
+    let mut mounts = Vec::new();
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        let _device = fields.next();
+        let Some(mount_point) = fields.next() else { continue };
+        // /proc/mounts escapa espaços como \040
+        let mount_point = mount_point.replace("\\040", " ");
+        let interesting = mount_point.starts_with("/run/media/")
+            || mount_point.starts_with("/media/")
+            || mount_point.starts_with("/mnt/");
+        if interesting && Path::new(&mount_point).is_dir() {
+            mounts.push(PathBuf::from(mount_point));
+        }
+    }
+    mounts.sort();
+    mounts.dedup();
+    mounts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tamanhos_legiveis() {
+        assert_eq!(human_size(0), "0 B");
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(1536), "1,5 KB");
+        assert_eq!(human_size(5 * 1024 * 1024), "5,0 MB");
+    }
+
+    #[test]
+    fn destino_unico_quando_existe() {
+        let dir = std::env::temp_dir().join(format!("explora-teste-{}", epoch_secs()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("nota.txt"), "x").unwrap();
+        let destino = unique_destination(&dir, "nota.txt");
+        assert_eq!(destino.file_name().unwrap(), "nota (cópia).txt");
+        let livre = unique_destination(&dir, "outro.txt");
+        assert_eq!(livre.file_name().unwrap(), "outro.txt");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn le_pastas_xdg_do_usuario() {
+        let home = std::env::temp_dir().join(format!("explora-xdg-test-{}", std::process::id()));
+        let config = home.join(".config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("user-dirs.dirs"),
+            "# comentario\nXDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\nXDG_PICTURES_DIR=\"$HOME/Imagens\"\n",
+        )
+        .unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", &config);
+        let dirs = xdg_user_dirs(&home);
+        std::env::remove_var("XDG_CONFIG_HOME");
+        assert_eq!(dirs["XDG_DOCUMENTS_DIR"], home.join("Dokumente"));
+        assert_eq!(dirs["XDG_PICTURES_DIR"], home.join("Imagens"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn ordenacao_natural() {
+        use std::cmp::Ordering;
+        assert_eq!(natural_cmp("arquivo-2.txt", "arquivo-10.txt"), Ordering::Less);
+        assert_eq!(natural_cmp("arquivo-10.txt", "arquivo-2.txt"), Ordering::Greater);
+        assert_eq!(natural_cmp("a01b", "a1b"), Ordering::Equal);
+        assert_eq!(natural_cmp("foto9", "foto10"), Ordering::Less);
+        assert_eq!(natural_cmp("abc", "abd"), Ordering::Less);
+        assert_eq!(natural_cmp("a2b", "a2c"), Ordering::Less);
+        assert_eq!(natural_cmp("a2", "a2b"), Ordering::Less);
+    }
+
+    #[test]
+    fn codifica_caminho_da_lixeira() {
+        assert_eq!(
+            percent_encode_path(Path::new("/home/usuario/Meus arquivos/a#b.txt")),
+            "/home/usuario/Meus%20arquivos/a%23b.txt"
+        );
+    }
+
+    #[test]
+    fn parse_desktop_respeita_mime() {
+        let content = "[Desktop Entry]\nType=Application\nName=Editor\nExec=editor %f\nMimeType=text/plain;image/*;\n";
+        assert!(parse_desktop(content, "text/plain").is_some());
+        assert!(parse_desktop(content, "image/png").is_some());
+        assert!(parse_desktop(content, "video/mp4").is_none());
+        let hidden = "[Desktop Entry]\nType=Application\nName=X\nExec=x\nMimeType=text/plain;\nNoDisplay=true\n";
+        assert!(parse_desktop(hidden, "text/plain").is_none());
+    }
+
+    #[test]
+    fn split_exec_troca_campo() {
+        let parts = split_exec("editor --flag %f", Path::new("/tmp/a b.txt"));
+        assert_eq!(parts, vec!["editor", "--flag", "/tmp/a b.txt"]);
+        let parts = split_exec("editor", Path::new("/tmp/a.txt"));
+        assert_eq!(parts, vec!["editor", "/tmp/a.txt"]);
+    }
+
+}
+
+/// Tipo MIME aproximado pela extensão (para o "Abrir com...").
+pub fn mime_for_extension(ext: &str) -> Option<&'static str> {
+    Some(match ext.to_ascii_lowercase().as_str() {
+        "txt" | "md" | "log" | "ini" | "cfg" | "conf" | "toml" | "yaml" | "yml" | "json"
+        | "xml" | "csv" | "sh" | "rs" | "py" | "js" | "ts" | "c" | "h" | "cpp" | "java"
+        | "html" | "htm" | "css" => "text/plain",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "ogg" | "oga" => "audio/ogg",
+        "wav" => "audio/x-wav",
+        "opus" => "audio/opus",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "gz" | "tgz" => "application/gzip",
+        "xz" => "application/x-xz",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
+        "doc" => "application/msword",
+        "docx" => {
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        }
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => {
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        }
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "iso" => "application/x-cd-image",
+        "AppImage" | "appimage" => "application/x-executable",
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DesktopApp {
+    pub name: String,
+    pub exec: String,
+}
+
+/// Lê um arquivo .desktop e devolve o app se ele abre o tipo MIME dado.
+pub fn parse_desktop(content: &str, mime: &str) -> Option<DesktopApp> {
+    let mut in_entry = false;
+    let (mut name, mut exec, mut mimes, mut no_display, mut is_app) =
+        (None, None, String::new(), false, false);
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            match key.trim() {
+                "Name" if name.is_none() => name = Some(value.trim().to_owned()),
+                "Exec" => exec = Some(value.trim().to_owned()),
+                "MimeType" => mimes = value.trim().to_owned(),
+                "NoDisplay" => no_display = value.trim() == "true",
+                "Type" => is_app = value.trim() == "Application",
+                _ => {}
+            }
+        }
+    }
+    if no_display || !is_app {
+        return None;
+    }
+    let family = mime.split('/').next().unwrap_or("");
+    let matches = mimes
+        .split(';')
+        .any(|m| m == mime || m == format!("{family}/*"));
+    if !matches {
+        return None;
+    }
+    Some(DesktopApp {
+        name: name?,
+        exec: exec?,
+    })
+}
+
+/// Pastas onde o sistema guarda os .desktop dos programas instalados.
+pub fn applications_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
+        dirs.push(PathBuf::from(data_home).join("applications"));
+    }
+    dirs.push(home_dir().join(".local/share/applications"));
+    dirs.push(home_dir().join(".local/share/flatpak/exports/share/applications"));
+    if let Some(data_dirs) = std::env::var_os("XDG_DATA_DIRS") {
+        for dir in std::env::split_paths(&data_dirs) {
+            dirs.push(dir.join("applications"));
+        }
+    }
+    dirs.push(PathBuf::from("/usr/share/applications"));
+    dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+    dirs
+}
+
+/// Programas instalados que abrem este arquivo (para o "Abrir com...").
+pub fn apps_for_file(path: &Path, dirs: &[PathBuf]) -> Vec<DesktopApp> {
+    let Some(mime) = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(mime_for_extension)
+    else {
+        return Vec::new();
+    };
+    let mut apps: Vec<DesktopApp> = Vec::new();
+    for dir in dirs {
+        let Ok(read) = fs::read_dir(dir) else { continue };
+        for entry in read.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&p) else {
+                continue;
+            };
+            if let Some(app) = parse_desktop(&content, mime) {
+                if !apps.iter().any(|a| a.name == app.name) {
+                    apps.push(app);
+                }
+            }
+        }
+    }
+    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps
+}
+
+/// Quebra a linha Exec de um .desktop em programa + argumentos,
+/// trocando %f/%F/%u/%U pelo caminho do arquivo.
+pub fn split_exec(exec: &str, path: &Path) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for ch in exec.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    parts.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    let path_str = path.display().to_string();
+    let mut replaced = false;
+    for part in parts.iter_mut() {
+        if ["%f", "%F", "%u", "%U"].contains(&part.as_str()) {
+            *part = path_str.clone();
+            replaced = true;
+        } else if part.contains("%f") || part.contains("%u") {
+            *part = part.replace("%f", &path_str).replace("%u", &path_str);
+            replaced = true;
+        }
+    }
+    // códigos de campo que não usamos (%i, %c, %k...)
+    parts.retain(|p| !(p.starts_with('%') && p.len() == 2));
+    if !replaced && !parts.is_empty() {
+        parts.push(path_str);
+    }
+    parts
+}

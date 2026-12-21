@@ -1,0 +1,11 @@
+/target
+*.pkg.tar.zst
+pkg/
+src/*.tar.*
+Explora.AppDir/
+*.AppImage
+dist/
+assets/icons/
+assets/explora.png
+assets/explora-512.png
+assets/explora-128.png

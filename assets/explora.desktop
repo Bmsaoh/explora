@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Explora
+GenericName=Explorador de arquivos
+Comment=Explorador de arquivos em Rust
+Exec=explora %f
+Icon=explora
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+StartupWMClass=explora
