@@ -4802,11 +4802,13 @@ mod interaction_tests {
         click(&mut app, &ctx, &mut time, Pos2::new(847.0, 567.0), egui::PointerButton::Primary);
         wait_until(&mut app, &ctx, &mut time, |_| registro.exists(), "botão Abrir abriu");
         // botão Renomear abre diálogo, Escape fecha
-        click(&mut app, &ctx, &mut time, Pos2::new(1130.0, 567.0), egui::PointerButton::Primary);
+        time += 0.05;
+        frame(&mut app, &ctx, time, vec![]);
+        click(&mut app, &ctx, &mut time, Pos2::new(1100.0, 567.0), egui::PointerButton::Primary);
         assert!(matches!(app.dialog, Dialog::Rename(_)), "botão Renomear");
         key(&mut app, &ctx, &mut time, egui::Key::Escape, false);
         // botão Lixeira abre confirmação, Escape fecha sem apagar
-        click(&mut app, &ctx, &mut time, Pos2::new(962.0, 607.0), egui::PointerButton::Primary);
+        click(&mut app, &ctx, &mut time, Pos2::new(940.0, 607.0), egui::PointerButton::Primary);
         assert!(matches!(app.dialog, Dialog::Delete(_)), "botão Lixeira");
         key(&mut app, &ctx, &mut time, egui::Key::Escape, false);
         assert!(base.join("nota.txt").exists(), "Escape não apagou");
