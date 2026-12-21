@@ -1,6 +1,6 @@
 # PKGBUILD local: rode `makepkg -si` dentro desta pasta no Arch Linux.
 pkgname=explora
-pkgver=1.5.0
+pkgver=1.6.0
 pkgrel=1
 pkgdesc="Explorador de arquivos gráfico em Rust (egui, Wayland/X11)"
 arch=('x86_64')

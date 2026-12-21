@@ -7,6 +7,7 @@ mod font_data;
 mod icon_data;
 mod fs_ops;
 mod icon;
+mod thumbs;
 
 use std::path::PathBuf;
 

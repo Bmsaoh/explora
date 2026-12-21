@@ -19,6 +19,7 @@ use eframe::egui::{
 
 use crate::fs_ops::{self, Entry};
 use crate::icon;
+use crate::thumbs::{self, Thumbs};
 
 // Paleta da interface (camadas do fundo ao destaque)
 const BG: Color32 = Color32::from_rgb(16, 19, 25);
@@ -192,6 +193,7 @@ pub struct Explora {
     trash_root: Option<PathBuf>,
     last_click: Option<(PathBuf, f64)>,
     apps_cache: Option<(String, Vec<fs_ops::DesktopApp>)>,
+    thumbs: Thumbs,
     applications_dirs: Option<Vec<PathBuf>>,
 }
 
@@ -262,7 +264,7 @@ impl Explora {
             watch_target,
             watch_rx,
             last_auto_reload: Instant::now(),
-            egui_ctx,
+            egui_ctx: Arc::clone(&egui_ctx),
             list_offset: 0.0,
             grid_offset: 0.0,
             list_viewport_h: 600.0,
@@ -275,6 +277,7 @@ impl Explora {
             trash_root: None,
             last_click: None,
             apps_cache: None,
+            thumbs: Thumbs::new(Arc::clone(&egui_ctx)),
             applications_dirs: None,
         };
         app.reload();
@@ -1853,7 +1856,15 @@ impl Explora {
                 Pos2::new(rect.left() + 10.0, rect.center().y - 14.0),
                 Vec2::splat(28.0),
             );
-            icon::draw_in(&painter, icon_rect, entry);
+            if !entry.is_dir && thumbs::is_image(&entry.path) {
+                if let Some((tex, size)) = self.thumbs.get(&entry.path) {
+                    thumbs::draw_cover(&painter, icon_rect, tex, size);
+                } else {
+                    icon::draw_in(&painter, icon_rect, entry);
+                }
+            } else {
+                icon::draw_in(&painter, icon_rect, entry);
+            }
             let text_color = if is_selected {
                 Color32::WHITE
             } else {
@@ -1934,11 +1945,27 @@ impl Explora {
                     painter.rect_filled(rect, 12.0, CARD);
                     painter.rect_stroke(rect, 12.0, egui::Stroke::new(1.0_f32, BORDER), egui::StrokeKind::Inside);
                 }
-                let icon_rect = Rect::from_min_size(
-                    Pos2::new(rect.center().x - 28.0, rect.top() + 8.0),
-                    Vec2::splat(56.0),
-                );
-                icon::draw_in(&painter, icon_rect, entry);
+                if !entry.is_dir && thumbs::is_image(&entry.path) {
+                    let thumb_rect = Rect::from_min_max(
+                        Pos2::new(rect.left() + 6.0, rect.top() + 6.0),
+                        Pos2::new(rect.right() - 6.0, rect.top() + 64.0),
+                    );
+                    if let Some((tex, size)) = self.thumbs.get(&entry.path) {
+                        thumbs::draw_cover(&painter, thumb_rect, tex, size);
+                    } else {
+                        let icon_rect = Rect::from_min_size(
+                            Pos2::new(rect.center().x - 28.0, rect.top() + 8.0),
+                            Vec2::splat(56.0),
+                        );
+                        icon::draw_in(&painter, icon_rect, entry);
+                    }
+                } else {
+                    let icon_rect = Rect::from_min_size(
+                        Pos2::new(rect.center().x - 28.0, rect.top() + 8.0),
+                        Vec2::splat(56.0),
+                    );
+                    icon::draw_in(&painter, icon_rect, entry);
+                }
 
                 let name_font = FontId::proportional(13.0);
                 // Nomes muito longos: corta o meio para caber em duas linhas.
@@ -2009,8 +2036,20 @@ impl Explora {
                 .corner_radius(16)
                 .inner_margin(egui::Margin::same(16))
                 .show(ui, |ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(84.0), Sense::hover());
-                    icon::draw_in(ui.painter(), rect, entry);
+                    if !entry.is_dir && thumbs::is_image(&entry.path) {
+                        if let Some((tex, size)) = self.thumbs.get(&entry.path) {
+                            let (rect, _) = ui
+                                .allocate_exact_size(Vec2::new(190.0, 140.0), Sense::hover());
+                            thumbs::draw_cover(ui.painter(), rect, tex, size);
+                        } else {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(84.0), Sense::hover());
+                            icon::draw_in(ui.painter(), rect, entry);
+                        }
+                    } else {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(84.0), Sense::hover());
+                        icon::draw_in(ui.painter(), rect, entry);
+                    }
                 });
         });
         ui.add_space(4.0);
@@ -2263,6 +2302,7 @@ impl Explora {
         }
         self.poll_load();
         self.poll_job();
+        self.thumbs.poll(ctx);
         if let Some(rx) = &self.open_rx {
             if let Ok(message) = rx.try_recv() {
                 self.error = Some(message);
@@ -3932,6 +3972,44 @@ mod interaction_tests {
         wait_until(&mut app, &ctx, &mut time, |a| !a.loading, "recarregar apos desfazer");
         assert!(base.join("b.txt").exists() && base.join("c.txt").exists(), "desfazer restaurou o lote");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn miniaturas_de_imagens() {
+        let base = std::env::temp_dir().join(format!(
+            "explora-thumbs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        for (name, color) in [("foto1.png", [200u8, 60, 60, 255]), ("foto2.png", [60, 160, 90, 255])] {
+            let img = image::RgbaImage::from_pixel(320, 240, image::Rgba(color));
+            img.save(base.join(name)).unwrap();
+        }
+        fs::write(base.join("texto.txt"), "oi").unwrap();
+        let ctx = egui::Context::default();
+        crate::setup_style(&ctx);
+        let mut app = Explora::new(Some(base.clone()));
+        app.view = ViewMode::Grid;
+        let mut time = 0.0;
+        wait_loaded(&mut app, &ctx, &mut time);
+        wait_until(
+            &mut app,
+            &ctx,
+            &mut time,
+            |a| a.thumbs.ready_count() >= 2,
+            "miniaturas decodificadas",
+        );
+        // Cache em disco criado
+        let cache_dir = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| fs_ops::home_dir().join(".cache"))
+            .join("explora/thumbs");
+        assert!(cache_dir.is_dir(), "cache de miniaturas existe");
         let _ = fs::remove_dir_all(&base);
     }
 
