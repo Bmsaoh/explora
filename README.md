@@ -105,6 +105,7 @@ explora
   instalados que abrem aquele tipo de arquivo), Outro programa...,
   copiar, recortar, colar, duplicar, renomear, copiar caminho,
   favoritar, terminal aqui
+- **Miniaturas de imagens** (PNG, JPEG, GIF, WebP, BMP) na grade, na lista e no painel de detalhes, com cache em disco e teto de memória
 - **Seleção múltipla**: `Ctrl+clique`, `Shift+clique`, caixa de seleção
   arrastando no fundo, `Ctrl+A` — copiar, mover, duplicar e lixeira em lote
 - **Arrastar e soltar**: arraste itens para pastas e locais da barra
