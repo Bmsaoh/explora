@@ -8,7 +8,7 @@ APPDIR="Explora.AppDir"
 ARCH_NAME="$(uname -m)"
 OUTPUT="Explora-${ARCH_NAME}.AppImage"
 
-./scripts/gen-icons.sh
+bash scripts/gen-icons.sh
 echo "==> Compilando em modo release..."
 cargo build --release
 

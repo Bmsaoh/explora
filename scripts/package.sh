@@ -14,12 +14,12 @@ case "$ARCH_NAME" in
 esac
 export VERSION NFPM_ARCH
 
-./scripts/gen-icons.sh
+bash scripts/gen-icons.sh
 cargo build --release
 mkdir -p dist
 
 echo "==> AppImage ($ARCH_NAME)"
-./build-appimage.sh
+bash build-appimage.sh
 cp "Explora-${ARCH_NAME}.AppImage" dist/
 
 if command -v nfpm >/dev/null 2>&1; then

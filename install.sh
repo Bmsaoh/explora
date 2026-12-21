@@ -22,7 +22,7 @@ else
   echo "Garanta Rust/cargo e as libs: OpenGL, libxkbcommon (+x11), libX11, Wayland, rsvg-convert."
 fi
 
-./scripts/gen-icons.sh
+bash scripts/gen-icons.sh
 echo "==> Compilando em modo release..."
 cargo build --release
 
