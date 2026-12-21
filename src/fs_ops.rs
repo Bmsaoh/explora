@@ -832,64 +832,92 @@ pub fn find_app_icon(icon: &str) -> Option<PathBuf> {
             None
         };
     }
-    let mut bases = vec![
-        home_dir().join(".local/share/icons"),
-        home_dir().join(".icons"),
-        PathBuf::from("/usr/share/icons"),
-        PathBuf::from("/usr/local/share/icons"),
-        PathBuf::from("/var/lib/flatpak/exports/share/icons"),
-        home_dir().join(".local/share/flatpak/exports/share/icons"),
-    ];
-    if let Some(data_dirs) = std::env::var_os("XDG_DATA_DIRS") {
-        for dir in std::env::split_paths(&data_dirs) {
-            bases.push(dir.join("icons"));
+    let name = icon
+        .strip_suffix(".png")
+        .or_else(|| icon.strip_suffix(".svg"))
+        .unwrap_or(icon);
+    icon_index().get(name).cloned()
+}
+
+/// Índice nome -> arquivo de todos os temas de ícones instalados,
+/// montado uma vez. Cobre qualquer tema, não só os conhecidos.
+fn icon_index() -> &'static std::collections::HashMap<String, PathBuf> {
+    static INDEX: std::sync::OnceLock<std::collections::HashMap<String, PathBuf>> =
+        std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut bases = vec![
+            home_dir().join(".local/share/icons"),
+            home_dir().join(".icons"),
+            PathBuf::from("/usr/share/icons"),
+            PathBuf::from("/usr/local/share/icons"),
+            PathBuf::from("/var/lib/flatpak/exports/share/icons"),
+            home_dir().join(".local/share/flatpak/exports/share/icons"),
+        ];
+        if let Some(data_dirs) = std::env::var_os("XDG_DATA_DIRS") {
+            for dir in std::env::split_paths(&data_dirs) {
+                bases.push(dir.join("icons"));
+            }
         }
-    }
-    for base in &bases {
-        for size in ["64x64", "48x48", "128x128", "32x32", "256x256", "96x96"] {
-            for theme in ["hicolor", "breeze", "Adwaita", "Papirus", "Yaru"] {
-                let candidate = base
-                    .join(theme)
-                    .join(size)
-                    .join("apps")
-                    .join(format!("{icon}.png"));
-                if candidate.exists() {
-                    return Some(candidate);
+        // Preferência: PNG 64 > SVG vetorial > outros tamanhos.
+        let subs = [
+            "64x64/apps",
+            "apps/64",
+            "scalable/apps",
+            "apps/scalable",
+            "48x48/apps",
+            "apps/48",
+            "128x128/apps",
+            "apps/128",
+            "32x32/apps",
+            "apps/32",
+            "256x256/apps",
+            "apps/256",
+        ];
+        let mut index: std::collections::HashMap<String, PathBuf> =
+            std::collections::HashMap::new();
+        for base in &bases {
+            let Ok(themes) = fs::read_dir(base) else {
+                continue;
+            };
+            for theme in themes.flatten() {
+                let theme_path = theme.path();
+                if !theme_path.is_dir() {
+                    continue;
+                }
+                for sub in subs {
+                    let dir = theme_path.join(sub);
+                    let Ok(files) = fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for file in files.flatten() {
+                        let path = file.path();
+                        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                        if ext != "png" && ext != "svg" {
+                            continue;
+                        }
+                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            index.entry(stem.to_owned()).or_insert(path);
+                        }
+                    }
                 }
             }
         }
-        // temas com estrutura apps/<tamanho>
-        for size in ["64", "48", "128", "32"] {
-            let candidate = base
-                .join("hicolor")
-                .join(size)
-                .join(format!("{icon}.png"));
-            if candidate.exists() {
-                return Some(candidate);
-            }
-        }
-    }
-    // SVG: estrutura do Breeze/Papirus/Adwaita (apps/<tamanho>, scalable/apps)
-    for base in &bases {
-        for theme in ["breeze", "breeze-dark", "Papirus", "Adwaita", "hicolor", "Yaru"] {
-            for sub in [
-                "apps/64", "apps/48", "apps/32", "scalable/apps", "64x64/apps",
-                "48x48/apps", "apps/scalable",
-            ] {
-                let candidate = base.join(theme).join(sub).join(format!("{icon}.svg"));
-                if candidate.exists() {
-                    return Some(candidate);
+        for dir in ["/usr/share/pixmaps", "/usr/local/share/pixmaps"] {
+            if let Ok(files) = fs::read_dir(dir) {
+                for file in files.flatten() {
+                    let path = file.path();
+                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    if ext != "png" && ext != "svg" {
+                        continue;
+                    }
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        index.entry(stem.to_owned()).or_insert(path);
+                    }
                 }
             }
         }
-    }
-    for dir in ["/usr/share/pixmaps", "/usr/local/share/pixmaps"] {
-        let candidate = Path::new(dir).join(format!("{icon}.png"));
-        if candidate.exists() {
-            return Some(candidate);
-        }
-    }
-    None
+        index
+    })
 }
 
 pub fn file_uri(path: &Path) -> String {
