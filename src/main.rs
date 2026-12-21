@@ -219,7 +219,7 @@ fn setup_style(ctx: &egui::Context) {
 fn install_icon(home: &std::path::Path, names: &[String]) -> bool {
     // pixmaps: fallback que alguns lancadores ainda consultam
     let pixmaps = home.join(".local/share/pixmaps/explora.png");
-    let png256: &[u8] = include_bytes!("../assets/explora.png");
+    let png256: &[u8] = icon_data::ICON_256_PNG;
     if std::fs::read(&pixmaps).map(|cur| cur != png256).unwrap_or(true) {
         if let Some(parent) = pixmaps.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -227,8 +227,8 @@ fn install_icon(home: &std::path::Path, names: &[String]) -> bool {
         let _ = std::fs::write(&pixmaps, png256);
     }
     let variants: [(&str, &str, &[u8]); 3] = [
-        ("256x256", "png", include_bytes!("../assets/explora.png")),
-        ("512x512", "png", include_bytes!("../assets/explora-512.png")),
+        ("256x256", "png", icon_data::ICON_256_PNG),
+        ("512x512", "png", icon_data::ICON_512_PNG),
         ("scalable", "svg", include_bytes!("../assets/explora.svg")),
     ];
     let mut wrote = false;
