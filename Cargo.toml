@@ -9,7 +9,6 @@ license = "MIT"
 # Interface gráfica imediata, com renderização OpenGL (glow).
 # Funciona em Wayland e X11, sem depender de GTK ou Qt.
 eframe = { version = "0.31", default-features = false, features = ["glow", "x11", "wayland"] }
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 libc = "0.2"
 
 [profile.release]

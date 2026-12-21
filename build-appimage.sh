@@ -112,7 +112,7 @@ find "$APPDIR" -type d -exec chmod 755 {} +
 find "$APPDIR" -type f -exec chmod a+r {} +
 chmod 755 "$APPDIR/AppRun" "$APPDIR/usr/bin/explora"
 rm -f "$OUTPUT"
-ARCH="$ARCH_NAME" "$APPIMAGETOOL" --appimage-extract-and-run --no-check-permissions "$APPDIR" "$OUTPUT"
+ARCH="$ARCH_NAME" "$APPIMAGETOOL" --appimage-extract-and-run --no-check-permissions --comp zstd "$APPDIR" "$OUTPUT"
 chmod +x "$OUTPUT"
 echo
 echo "Pronto: $OUTPUT"

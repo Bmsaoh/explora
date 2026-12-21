@@ -322,12 +322,29 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
+/// Data/hora local via localtime_r (sem dependencia de calendario).
+fn local_parts(time: SystemTime) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    let secs = match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as libc::time_t,
+        Err(e) => -(e.duration().as_secs() as libc::time_t),
+    };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return None;
+    }
+    Some((
+        tm.tm_year + 1900,
+        (tm.tm_mon + 1) as u32,
+        tm.tm_mday as u32,
+        tm.tm_hour as u32,
+        tm.tm_min as u32,
+        tm.tm_sec as u32,
+    ))
+}
+
 pub fn format_date(time: Option<SystemTime>) -> String {
-    match time {
-        Some(t) => {
-            let dt: chrono::DateTime<chrono::Local> = t.into();
-            dt.format("%d/%m/%Y %H:%M").to_string()
-        }
+    match time.and_then(local_parts) {
+        Some((y, mo, d, h, mi, _)) => format!("{d:02}/{mo:02}/{y} {h:02}:{mi:02}"),
         None => "—".to_owned(),
     }
 }
@@ -442,7 +459,9 @@ pub fn move_to_trash_in(path: &Path, root: Option<&Path>) -> Result<PathBuf, Str
             .unwrap_or_else(|_| PathBuf::from("/"))
             .join(path)
     };
-    let deletion_date = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S");
+    let deletion_date = local_parts(SystemTime::now())
+        .map(|(y, mo, d, h, mi, se)| format!("{y}-{mo:02}-{d:02}T{h:02}:{mi:02}:{se:02}"))
+        .unwrap_or_default();
     let info = format!(
         "[Trash Info]\nPath={}\nDeletionDate={deletion_date}\n",
         percent_encode_path(&absolute)

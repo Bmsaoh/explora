@@ -86,7 +86,7 @@ enum Dialog {
 
 enum Action {
     Navigate(PathBuf),
-    Open(Entry),
+    Open(Rc<Entry>),
     Back,
     Forward,
     Up,
@@ -524,9 +524,9 @@ impl Explora {
         visible
     }
 
-    fn selected_entry(&self) -> Option<Entry> {
+    fn selected_entry(&self) -> Option<Rc<Entry>> {
         let sel = self.selected.as_ref()?;
-        self.entries.iter().find(|e| &e.path == sel).map(|e| (**e).clone())
+        self.entries.iter().find(|e| &e.path == sel).cloned()
     }
 
     /// Clique duplo próprio (mesmo item em até 450 ms). O double_clicked
@@ -1399,7 +1399,7 @@ impl Explora {
 
     fn entry_context_menu(
         ui: &mut egui::Ui,
-        entry: &Entry,
+        entry: &Rc<Entry>,
         apps: &[fs_ops::DesktopApp],
         can_paste: bool,
         action: &mut Option<Action>,
@@ -1621,7 +1621,7 @@ impl Explora {
             if response.clicked() {
                 self.selected = Some(entry.path.clone());
                 if self.register_click(&entry.path, ui.input(|i| i.time)) {
-                    *action = Some(Action::Open((**entry).clone()));
+                    *action = Some(Action::Open(entry.clone()));
                 }
             }
                     let entry_clone = entry.clone();
@@ -1722,7 +1722,7 @@ impl Explora {
                 if response.clicked() {
                     self.selected = Some(entry.path.clone());
                     if self.register_click(&entry.path, ui.input(|i| i.time)) {
-                        *action = Some(Action::Open((**entry).clone()));
+                        *action = Some(Action::Open(entry.clone()));
                     }
                 }
                             let entry_clone = entry.clone();
@@ -1738,7 +1738,7 @@ impl Explora {
         self.grid_offset = output.state.offset.y;
     }
 
-    fn details(&mut self, ui: &mut egui::Ui, entry: &Entry, action: &mut Option<Action>) {
+    fn details(&mut self, ui: &mut egui::Ui, entry: &Rc<Entry>, action: &mut Option<Action>) {
         ui.add_space(6.0);
         ui.vertical_centered(|ui| {
             egui::Frame::new()
