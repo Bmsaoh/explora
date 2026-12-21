@@ -588,6 +588,8 @@ mod tests {
     fn split_exec_troca_campo() {
         let parts = split_exec("editor --flag %f", Path::new("/tmp/a b.txt"));
         assert_eq!(parts, vec!["editor", "--flag", "/tmp/a b.txt"]);
+        let parts = split_exec("viewer %U", Path::new("/tmp/a b.jpg"));
+        assert_eq!(parts, vec!["viewer", "file:///tmp/a%20b.jpg"]);
         let parts = split_exec("editor", Path::new("/tmp/a.txt"));
         assert_eq!(parts, vec!["editor", "/tmp/a.txt"]);
     }
@@ -811,6 +813,19 @@ fn parse_desktop_any(content: &str) -> Option<DesktopApp> {
 
 /// Quebra a linha Exec de um .desktop em programa + argumentos,
 /// trocando %f/%F/%u/%U pelo caminho do arquivo.
+pub fn file_uri(path: &Path) -> String {
+    let mut uri = String::from("file://");
+    for byte in path.as_os_str().as_encoded_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                uri.push(*byte as char)
+            }
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri
+}
+
 pub fn split_exec(exec: &str, path: &Path) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -830,14 +845,24 @@ pub fn split_exec(exec: &str, path: &Path) -> Vec<String> {
         parts.push(current);
     }
     let path_str = path.display().to_string();
+    // %u/%U esperam URI file:// (especificacao freedesktop); %f/%F, caminho.
+    let uri = file_uri(path);
     let mut replaced = false;
     for part in parts.iter_mut() {
-        if ["%f", "%F", "%u", "%U"].contains(&part.as_str()) {
-            *part = path_str.clone();
-            replaced = true;
-        } else if part.contains("%f") || part.contains("%u") {
-            *part = part.replace("%f", &path_str).replace("%u", &path_str);
-            replaced = true;
+        match part.as_str() {
+            "%f" | "%F" => {
+                *part = path_str.clone();
+                replaced = true;
+            }
+            "%u" | "%U" => {
+                *part = uri.clone();
+                replaced = true;
+            }
+            _ if part.contains("%f") || part.contains("%u") => {
+                *part = part.replace("%f", &path_str).replace("%u", &uri);
+                replaced = true;
+            }
+            _ => {}
         }
     }
     // códigos de campo que não usamos (%i, %c, %k...)
